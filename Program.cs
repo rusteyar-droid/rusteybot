@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Net.Sockets;
 using System.Text;
 using Multiplicity.Packets;
@@ -71,6 +72,17 @@ internal sealed class Bot
     private TcpClient? _tcp;
     private NetworkStream? _stream;
     private byte _slot;
+    private readonly Dictionary<long, ushort> _tiles = new();
+    private static readonly ulong[] FrameImportant =
+    {
+        0x2086041EBD3FFC38, 0x600647FFFFFEE780, 0x0F0478200021EFF3, 0x40FFFA981F968200,
+        0xF47FFFFFEFF8E000, 0x17F01FDC200EC019, 0x3FF83B987C600FFC, 0xE60A6FF118FFE3F0,
+        0x3FB1DFFBC43EFFC0, 0xA5E1FBFFFFFFFFF8, 0xFDE0000003977FFD, 0x00038000207B1FEF,
+    };
+
+    private const ushort Air = 0xFFFF;
+    private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
+    private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
     private readonly List<string> _owners = (Environment.GetEnvironmentVariable("BOT_OWNER") ?? "")
         .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
@@ -156,40 +168,65 @@ internal sealed class Bot
         }
         Say("أهلاً، أنا Kareem. اكتب: امشي يمين / احفر تحت / اقف");
 
-        // Autonomous behaviour: walk the surface and chop what is in front at tree height,
-        // turning around every few seconds. This is the seed of the planner layer.
+        // Planner: use the decoded tile map to pick a real goal (nearest tree), walk to it and chop it.
         _ = Task.Run(async () =>
         {
-            int dir = +1;
+            int exploreDir = +1;
             while (!ct.IsCancellationRequested)
             {
                 if (!await _actionLock.WaitAsync(0)) { try { await Task.Delay(700, ct); } catch { return; } continue; }
                 try
                 {
-                    float speed = 0f;
-                    var sw = Stopwatch.StartNew();
-                    int chopTick = 0;
-                    while (sw.Elapsed.TotalSeconds < 10 && !ct.IsCancellationRequested)
+                    int px = (int)Math.Floor(_px / 16f);
+                    int py = (int)Math.Floor(_py / 16f);
+                    var tree = FindTree(px, py, 80);
+                    if (tree == null)
                     {
-                        speed = Math.Min(48f, speed + 6f);
-                        _px += (speed / 60f) * dir;
-                        SendUpdate(speed * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
-                        await Task.Delay(16, ct);
-                        if (++chopTick % 45 == 0)
+                        Log("no tree in range, exploring");
+                        var sw0 = Stopwatch.StartNew();
+                        while (sw0.Elapsed.TotalSeconds < 5 && !ct.IsCancellationRequested)
                         {
-                            int tx = (int)Math.Floor(_px / 16f) + dir;
-                            int tyHead = (int)Math.Floor(_py / 16f) - 1;
-                            for (int k = 0; k < 2; k++)
-                                Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)(tyHead - k), Value = 0, Style = 0 });
+                            _px += (48f / 60f) * exploreDir;
+                            SendUpdate(48f * exploreDir, exploreDir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
+                            await Task.Delay(16, ct);
                         }
+                        SendUpdate(0f, UpdatePlayerControlFlags.None);
+                        exploreDir = -exploreDir;
+                        continue;
+                    }
+                    int tx = tree.Value.x, ty = tree.Value.y;
+                    Log($"goal: tree at ({tx},{ty}); player ({px},{py})");
+                    int guard = 0;
+                    while (guard++ < 500 && !ct.IsCancellationRequested)
+                    {
+                        int cur = (int)Math.Floor(_px / 16f);
+                        if (Math.Abs(cur - tx) <= 1) break;
+                        int dir = tx > cur ? +1 : -1;
+                        _px += (48f / 60f) * dir;
+                        SendUpdate(48f * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
+                        await Task.Delay(16, ct);
                     }
                     SendUpdate(0f, UpdatePlayerControlFlags.None);
-                    Log($"autonomous: walked to tile ({_px / 16:F0},{_py / 16:F0}), turning");
-                    dir = -dir;
+                    for (int pass = 0; pass < 5 && !ct.IsCancellationRequested; pass++)
+                    {
+                        bool any = false;
+                        for (int k = 0; k < 10; k++)
+                        {
+                            int tyy = ty - k;
+                            if (TileAt(tx, tyy) != 5) break;
+                            any = true;
+                            Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)tyy, Value = 0, Style = 0 });
+                            _tiles[Key(tx, tyy)] = Air;
+                            await Task.Delay(120, ct);
+                        }
+                        if (!any) break;
+                        await Task.Delay(200, ct);
+                    }
+                    Log($"chopped tree at ({tx},{ty})");
                 }
                 catch (OperationCanceledException) { return; }
                 finally { _actionLock.Release(); }
-                try { await Task.Delay(500, ct); } catch { return; }
+                try { await Task.Delay(300, ct); } catch { return; }
             }
         }, ct);
 
@@ -455,6 +492,8 @@ internal sealed class Bot
             }
 
             case 10:
+                try { ReadSection(frame, payloadLen); }
+                catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
             case 12:
@@ -462,6 +501,83 @@ internal sealed class Bot
                 if (!_spawned) SendSpawn();
                 break;
         }
+    }
+
+    private void ReadSection(byte[] frame, int payloadLen)
+    {
+        byte[] raw;
+        using (var input = new MemoryStream(frame, 1, payloadLen))
+        using (var def = new DeflateStream(input, CompressionMode.Decompress))
+        using (var outMs = new MemoryStream())
+        {
+            def.CopyTo(outMs);
+            raw = outMs.ToArray();
+        }
+        if (raw.Length < 12) return;
+        int sx = BitConverter.ToInt32(raw, 0);
+        int sy = BitConverter.ToInt32(raw, 4);
+        short w = BitConverter.ToInt16(raw, 8);
+        short h = BitConverter.ToInt16(raw, 10);
+        if (w <= 0 || h <= 0 || (long)w * h > 200 * 150) return;
+        int p = 12, n = 0, total = w * h;
+        while (n < total && p < raw.Length)
+        {
+            byte f1 = raw[p++];
+            byte f2 = 0, f3 = 0;
+            if ((f1 & 1) != 0 && p < raw.Length) f2 = raw[p++];
+            if ((f2 & 1) != 0 && p < raw.Length) f3 = raw[p++];
+            if ((f3 & 1) != 0) p++;
+            bool active = (f1 & 2) != 0;
+            int block = 0;
+            if (active)
+            {
+                if (p >= raw.Length) break;
+                int low = raw[p++];
+                block = low;
+                if ((f1 & 0x20) != 0) { if (p >= raw.Length) break; block = (raw[p++] << 8) | low; }
+                if (FrameImp(block)) p += 4;
+                if ((f3 & 8) != 0) p++;
+            }
+            if ((f1 & 4) != 0) { p++; if ((f3 & 0x10) != 0) p++; }
+            if ((f1 & 0x18) != 0) p++;
+            int run = 0;
+            if ((f1 & 0x40) != 0) { if (p >= raw.Length) break; run = raw[p++]; }
+            else if ((f1 & 0x80) != 0) { if (p + 1 >= raw.Length) break; run = raw[p] | (raw[p + 1] << 8); p += 2; }
+            for (int k = 0; k <= run && n + k < total; k++)
+            {
+                int idx = n + k;
+                int tx = sx + idx % w;
+                int ty = sy + idx / w;
+                _tiles[Key(tx, ty)] = (ushort)(active ? block : Air);
+            }
+            n += run + 1;
+        }
+        Log($"section {sx},{sy}: {n} tiles, map={_tiles.Count}");
+    }
+
+    private int TileAt(int x, int y) => _tiles.TryGetValue(Key(x, y), out var b) ? b : -2;
+
+    private bool IsSolid(int x, int y) { int t = TileAt(x, y); return t > 0 && t != 5 && t != Air; }
+
+    private (int x, int y)? FindTree(int px, int py, int radius)
+    {
+        for (int d = 1; d <= radius; d++)
+        {
+            for (int sgn = 0; sgn < 2; sgn++)
+            {
+                int tx = px + (sgn == 0 ? d : -d);
+                for (int ty = py + 1; ty >= py - 25; ty--)
+                {
+                    if (TileAt(tx, ty) == 5)
+                    {
+                        int lowest = ty;
+                        while (TileAt(tx, lowest + 1) == 5) lowest++;
+                        return (tx, lowest);
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private void SendPlayerInfo()
