@@ -156,6 +156,43 @@ internal sealed class Bot
         }
         Say("أهلاً، أنا Kareem. اكتب: امشي يمين / احفر تحت / اقف");
 
+        // Autonomous behaviour: walk the surface and chop what is in front at tree height,
+        // turning around every few seconds. This is the seed of the planner layer.
+        _ = Task.Run(async () =>
+        {
+            int dir = +1;
+            while (!ct.IsCancellationRequested)
+            {
+                if (!await _actionLock.WaitAsync(0)) { try { await Task.Delay(700, ct); } catch { return; } continue; }
+                try
+                {
+                    float speed = 0f;
+                    var sw = Stopwatch.StartNew();
+                    int chopTick = 0;
+                    while (sw.Elapsed.TotalSeconds < 10 && !ct.IsCancellationRequested)
+                    {
+                        speed = Math.Min(48f, speed + 6f);
+                        _px += (speed / 60f) * dir;
+                        SendUpdate(speed * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
+                        await Task.Delay(16, ct);
+                        if (++chopTick % 45 == 0)
+                        {
+                            int tx = (int)Math.Floor(_px / 16f) + dir;
+                            int tyHead = (int)Math.Floor(_py / 16f) - 1;
+                            for (int k = 0; k < 2; k++)
+                                Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)(tyHead - k), Value = 0, Style = 0 });
+                        }
+                    }
+                    SendUpdate(0f, UpdatePlayerControlFlags.None);
+                    Log($"autonomous: walked to tile ({_px / 16:F0},{_py / 16:F0}), turning");
+                    dir = -dir;
+                }
+                catch (OperationCanceledException) { return; }
+                finally { _actionLock.Release(); }
+                try { await Task.Delay(500, ct); } catch { return; }
+            }
+        }, ct);
+
         // Stay alive and listen for commands (the parent may also type them on stdin).
         var stdinTask = Task.Run(async () =>
         {
