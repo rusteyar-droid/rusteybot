@@ -157,7 +157,9 @@ internal sealed class Bot
             }
         }, ct);
 
-        await Task.WhenAny(readerTask, stdinTask);
+        // Stay connected until the socket dies. A closed stdin (e.g. in a container)
+        // must not tear down the session; stdin is only an optional manual-command channel.
+        await readerTask;
     }
 
     private async Task HandleCommand(string text, CancellationToken ct)
