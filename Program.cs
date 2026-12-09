@@ -135,6 +135,16 @@ internal sealed class Bot
         await Task.Delay(700, ct);
         Log($"spawned at tile ({_spawnX},{_spawnY})");
 
+        // Keep-alive: the server drops clients that send nothing for a few minutes.
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try { await Task.Delay(3000, ct); } catch { break; }
+                try { SendUpdate(0f, UpdatePlayerControlFlags.None); } catch { break; }
+            }
+        }, ct);
+
         var sayMode = Environment.GetEnvironmentVariable("BOT_SAY");
         if (!string.IsNullOrEmpty(sayMode))
         {
@@ -144,7 +154,7 @@ internal sealed class Bot
             await Task.Delay(8000, ct);
             return;
         }
-        Say("أهلاً، أنا RusteyBot. اكتب: امشي يمين / احفر تحت / اقف");
+        Say("أهلاً، أنا Kareem. اكتب: امشي يمين / احفر تحت / اقف");
 
         // Stay alive and listen for commands (the parent may also type them on stdin).
         var stdinTask = Task.Run(async () =>
@@ -292,8 +302,32 @@ internal sealed class Bot
         switch (id)
         {
             case 2:
-                Log("DISCONNECTED by server");
+            {
+                try
+                {
+                    var br = Body(frame, payloadLen);
+                    byte mode = br.ReadByte();
+                    string s = br.ReadString();
+                    string extra = "";
+                    if (mode == 1 || mode == 2)
+                    {
+                        byte n = br.ReadByte();
+                        extra = $" args={n}";
+                        for (int i = 0; i < n; i++)
+                        {
+                            byte m2 = br.ReadByte();
+                            string a = br.ReadString();
+                            extra += $" [{m2}:{a}]";
+                        }
+                    }
+                    Log($"DISCONNECTED by server: mode={mode} msg='{s}'{extra}");
+                }
+                catch (Exception ex)
+                {
+                    Log($"DISCONNECTED by server (decode fail: {ex.Message}) hex={BitConverter.ToString(frame, 0, Math.Min(frame.Length, 80))}");
+                }
                 break;
+            }
 
             case 4: // PlayerInfo broadcast: slot -> character name (manual parse)
             {
