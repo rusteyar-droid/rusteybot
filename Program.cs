@@ -174,6 +174,7 @@ internal sealed class Bot
     private short _maxTilesX, _maxTilesY;
     private float _px, _py;
     private bool _spawned, _askedSections;
+    private readonly HashSet<(int, int)> _askedMap = new();
     private readonly object _sendLock = new();
     private readonly SemaphoreSlim _actionLock = new(1, 1);
     private readonly Random _rng = new();
@@ -340,6 +341,16 @@ internal sealed class Bot
             return;
         }
 
+        if (Environment.GetEnvironmentVariable("BOT_TEST_DEATH") == "1")
+        {
+            await Task.Delay(4000, ct);
+            Log("test: forcing death");
+            OnDeath("test");
+            await Task.Delay(14000, ct);
+            Log($"test: after death spawned={_spawned} deaths={_deaths} tile=({TileX()},{TileY()})");
+            return;
+        }
+
         // Planner: pick its own goal from the decoded map instead of following orders.
         // Goals: chop wood, explore the surface for more trees, mine ore it can see,
         // dig a shaft when it has wood, and climb back out when it has gone too deep.
@@ -354,6 +365,11 @@ internal sealed class Bot
                     if (!_spawned)
                     {
                         try { await Task.Delay(500, ct); } catch { return; }
+                        continue;
+                    }
+                    // Get hit by something? Hit back instead of standing there taking it.
+                    if ((DateTime.UtcNow - _lastHurt).TotalSeconds < 15 && await FightNearest(ct))
+                    {
                         continue;
                     }
                     if (!_autonomy)
@@ -432,6 +448,7 @@ internal sealed class Bot
                     if (TileAt(px, py + 1) == -2 && TileAt(px, py + 2) == -2)
                     {
                         Log("map not loaded here yet, waiting");
+                        EnsureMapAround();
                         await Task.Delay(700, ct);
                     }
 
@@ -507,9 +524,27 @@ internal sealed class Bot
         await readerTask;
     }
 
+    // One normal form for every command match: lower-case English, and fold the Arabic
+    // letter variants people type interchangeably (ya/alef-maqsura, hamza alefs, ta-marbuta)
+    // so "تعالي" and "تعالى" hit the same check.
+    private static string Norm(string s)
+    {
+        if (string.IsNullOrEmpty(s)) return "";
+        var sb = new System.Text.StringBuilder(s.Length);
+        foreach (char ch in s.Trim().ToLowerInvariant())
+        {
+            char c = ch;
+            if (c == '\u0649') c = '\u064A';
+            else if (c == '\u0623' || c == '\u0625' || c == '\u0622') c = '\u0627';
+            else if (c == '\u0629') c = '\u0647';
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
     private async Task HandleCommand(string text, CancellationToken ct)
     {
-        var t = text.Trim();
+        var t = Norm(text);
         Log($"command: {t}");
         if (t.Contains("hp") || t.Contains("health") || t.Contains("mana") || t.Contains("صحت") || t.Contains("حيات") || t.Contains("مانا") || t.Contains("دمي"))
         {
@@ -548,7 +583,7 @@ internal sealed class Bot
             });
             return;
         }
-        if (t.Contains("تعالى") || t.Contains("come here") || t == "come" || t.Contains("اتبع") || t.Contains("follow me"))
+        if (t.Contains("تعالي") || t.Contains("come here") || t == "come" || t.Contains("اتبع") || t.Contains("follow me"))
         {
             byte os = OwnerSlot();
             for (int w = 0; w < 10 && !(_otherPos.ContainsKey(os)); w++) { try { await Task.Delay(300, ct); } catch { break; } }
@@ -558,15 +593,37 @@ internal sealed class Bot
                 return;
             }
             Say("on my way.");
-            int otxc = (int)Math.Floor(opc.x / 16f);
-            for (int st = 0; st < 40 && !ct.IsCancellationRequested; st++)
+            int blocked = 0;
+            for (int st = 0; st < 150 && !ct.IsCancellationRequested; st++)
             {
                 if (!_otherPos.TryGetValue(os, out var opn)) break;
-                int now = (int)Math.Floor(opn.x / 16f);
-                if (Math.Abs(now - TileX()) <= 2) break;
-                if (!await StepForward(now > TileX() ? +1 : -1, ct)) break;
+                int otx = (int)Math.Floor(opn.x / 16f);
+                int oty = (int)Math.Floor(opn.y / 16f);
+                int dx = otx - TileX(), dy = oty - TileY();
+                if (Math.Abs(dx) <= 2 && Math.Abs(dy) <= 4)
+                {
+                    Say("here I am.");
+                    Log($"come done at ({TileX()},{TileY()}), owner ({otx},{oty})");
+                    return;
+                }
+                EnsureMapAround();
+                if (!await StepForward(dx >= 0 ? +1 : -1, ct))
+                {
+                    blocked++;
+                    Log($"come: step blocked {blocked} at ({TileX()},{TileY()}) target ({otx},{oty})");
+                    if (blocked >= 2 && TryDigAhead(dx >= 0 ? +1 : -1)) { blocked = 0; continue; }
+                    if (blocked >= 5)
+                    {
+                        Say("I can't find a way to you - come a bit closer?");
+                        return;
+                    }
+                    try { await Task.Delay(250, ct); } catch { return; }
+                    continue;
+                }
+                blocked = 0;
             }
-            Say("here I am.");
+            Say("I couldn't reach you, I'm stuck.");
+            Log($"come gave up at ({TileX()},{TileY()})");
             return;
         }
         if (t.Contains("هات") || t.Contains("سلم") || t.Contains("give") || t.Contains("hand it") || t.Contains("hand over"))
@@ -580,7 +637,8 @@ internal sealed class Bot
             Say("ok, playing on my own now.");
             return;
         }
-        if (t.Contains("استنى") || t.Contains("اقف") || t.Contains("قف") || t.Contains("stop") || t.Contains("wait") || t.Contains("stay"))
+        if (t.Contains("استني") || t.Contains("اقف") || t.Contains("قف") || t.Contains("بطل") || t.Contains("مكانك")
+            || t.Contains("stop") || t.Contains("wait") || t.Contains("stay"))
         {
             _autonomy = false;
             SendUpdate(0f, UpdatePlayerControlFlags.None);
@@ -596,7 +654,14 @@ internal sealed class Bot
         else if (t.Contains("بيكاكس") || t.Contains("pickaxe"))
             Say("pickaxe: 3 iron or lead bars + 3 wood at an anvil. molten needs hellstone bars + obsidian.");
         else
+        {
             Log("unrecognized, ignoring");
+            if ((DateTime.UtcNow - _lastUnknownReply).TotalSeconds > 8)
+            {
+                _lastUnknownReply = DateTime.UtcNow;
+                Say("not sure what you mean - try: come, stop, mine, kill, give, play, drink, hp.");
+            }
+        }
     }
 
     private async Task Walk(double seconds, int dir, CancellationToken ct)
@@ -749,6 +814,10 @@ internal sealed class Bot
 
     private static readonly string _password = Environment.GetEnvironmentVariable("BOT_PASSWORD") ?? "";
     private int _hp = 100, _maxHp = 100, _mp = 20, _maxMp = 20;
+    private DateTime _lastHurt = DateTime.MinValue;
+    private bool _dead;
+    private short _deaths;
+    private DateTime _lastUnknownReply = DateTime.MinValue;
     private readonly Dictionary<int, (short item, short stack, byte prefix)> _inv = new();
     // swords we know by item id (ids from the Terraria wiki item list), weakest first
     private static readonly short[] WeaponTiers = { 24, 3507, 6, 881, 3508, 4, 3496, 3514, 3490, 3520, 3484, 653, 921, 656, 659, 1166, 989, 723, 483, 1185, 484, 482 };
@@ -1038,9 +1107,26 @@ internal sealed class Bot
                 try
                 {
                     var php = new PlayerHp(Body(frame, payloadLen));
-                    if (php.PlayerId == _slot) { _hp = php.Hp; _maxHp = php.MaxHp; }
+                    if (php.PlayerId == _slot)
+                    {
+                        if (php.Hp < _hp) { _lastHurt = DateTime.UtcNow; Log($"took damage: hp {php.Hp}/{php.MaxHp}"); }
+                        _hp = php.Hp; _maxHp = php.MaxHp;
+                        if (_hp <= 0) OnDeath("hp hit zero");
+                    }
                 }
                 catch (Exception ex) { Log($"hp parse error: {ex.Message}"); }
+                break;
+            }
+            case 44:  // PlayerDeath
+            case 118: // PlayerDeathV2 (1.4.6+)
+            {
+                try
+                {
+                    byte who = frame[1];
+                    if (who == _slot) OnDeath("death packet");
+                    else Log($"player {who} died");
+                }
+                catch (Exception ex) { Log($"death parse error: {ex.Message}"); }
                 break;
             }
             case 42: // PlayerMana: playerId byte, mana int16, maxMana int16
@@ -1112,14 +1198,14 @@ internal sealed class Bot
         Log($"section {sx},{sy}: {n} tiles, map={_tiles.Count}");
     }
 
-    private void DropItem(short itemType, short stack, byte prefix)
+    private void DropItem(short itemType, short stack, byte prefix, float? atX = null, float? atY = null)
     {
         float dir = (TileX() % 2 == 0) ? 1f : -1f;
         Send(new ItemDrop
         {
             ItemIndex = itemType,
-            PositionX = _px,
-            PositionY = _py,
+            PositionX = atX ?? _px,
+            PositionY = atY ?? _py,
             VelocityX = dir * 2f,
             VelocityY = -1f,
             Stack = stack,
@@ -1139,20 +1225,44 @@ internal sealed class Bot
             Say("I can't see you, come closer and ask again.");
             return;
         }
-        int otx = (int)Math.Floor(op.x / 16f);
-        for (int st = 0; st < 8 && Math.Abs(otx - TileX()) > 3 && !ct.IsCancellationRequested; st++)
+        int blocked = 0;
+        for (int st = 0; st < 150 && !ct.IsCancellationRequested; st++)
         {
-            if (!await StepForward(otx > TileX() ? +1 : -1, ct)) break;
+            if (!_otherPos.TryGetValue(oslot, out var opn)) break;
+            int otx = (int)Math.Floor(opn.x / 16f);
+            int oty = (int)Math.Floor(opn.y / 16f);
+            int dx = otx - TileX(), dy = oty - TileY();
+            if (Math.Abs(dx) <= 2 && Math.Abs(dy) <= 4) break;
+            EnsureMapAround();
+            if (!await StepForward(dx >= 0 ? +1 : -1, ct))
+            {
+                if (blocked + 1 >= 2 && TryDigAhead(dx >= 0 ? +1 : -1)) { blocked = 0; continue; }
+                if (++blocked >= 5) { Log($"give: cannot reach owner, dropping here at ({TileX()},{TileY()})"); break; }
+                try { await Task.Delay(250, ct); } catch { break; }
+                continue;
+            }
+            blocked = 0;
         }
         int given = 0;
+        float dropX = _px, dropY = _py;
+        if (_otherPos.TryGetValue(oslot, out var opDrop)
+            && Math.Abs((int)Math.Floor(opDrop.x / 16f) - TileX()) <= 3)
+        {
+            dropX = opDrop.x; dropY = opDrop.y;   // drop it right where abaaty stands
+        }
         foreach (var kv in _inv.Where(k => k.Key != 0 && k.Value.item != 0 && k.Value.stack > 0).ToList())
         {
-            DropItem(kv.Value.item, kv.Value.stack, kv.Value.prefix);
+            DropItem(kv.Value.item, kv.Value.stack, kv.Value.prefix, dropX, dropY);
             _inv.Remove(kv.Key);
             given++;
         }
-        Say(given > 0 ? $"here you go, {given} stack(s) on the ground." : "my bag is empty right now.");
-        Log($"give: dropped {given} stack(s) next to owner");
+        int myX = TileX(), myY = TileY();
+        bool atOwner = _otherPos.TryGetValue(oslot, out var opf)
+            && Math.Abs((int)Math.Floor(opf.x / 16f) - myX) <= 3;
+        Say(given == 0 ? "my bag is empty right now."
+            : atOwner ? $"here you go, {given} stack(s) at my feet."
+                      : $"couldn't reach you - I dropped {given} stack(s) at tile {myX},{myY}.");
+        Log($"give: dropped {given} stack(s) at ({myX},{myY}) atOwner={atOwner}");
     }
 
     private void TryPickup()
@@ -1316,10 +1426,10 @@ internal sealed class Bot
     }
 
     private static readonly string[] _cmdWords = { "kill", "attack", "fight", "stop", "wait", "stay", "play", "mine", "dig", "walk", "hp", "follow", "come",
-        "اقتل", "هاجم", "اقف", "استنى", "العب", "احفر", "امشي", "تعالى", "اتبع", "صحت" };
+        "اقتل", "هاجم", "اقف", "استني", "العب", "احفر", "امشي", "تعالي", "اتبع", "صحت" };
     private static bool LooksLikeCommand(string text)
     {
-        var low = text.ToLowerInvariant();
+        var low = Norm(text);
         return _cmdWords.Any(w => low.Contains(w));
     }
 
@@ -1451,8 +1561,44 @@ internal sealed class Bot
 
     // One walking step with obstacle mining, small drops and narrow-gap hops.
     // Returns false when the way ahead is a wide gap or a cliff.
+    // The server only streams the map sections we ask for, so walking out of the spawn
+    // section used to leave every tile unknown and every step failing. Ask for the section
+    // we are standing in whenever it changes.
+    private void EnsureMapAround()
+    {
+        int sx = (TileX() / 200) * 200;
+        int sy = (TileY() / 150) * 150;
+        if (_askedMap.Add((sx, sy)))
+        {
+            Send(new TileGetSection { X = (short)sx, Y = (short)sy, Team = 0 });
+            Log($"asked for map section {sx},{sy}");
+        }
+    }
+
+    // When a wall stops us on the way to the owner, mine it instead of giving up.
+    private bool TryDigAhead(int dir)
+    {
+        int px = TileX(), py = TileY();
+        int ax = px + dir;
+        if (PlayerNear(ax, py, 3)) return false;
+        bool any = false;
+        for (int dy = 0; dy >= -1; dy--)
+        {
+            int t = TileAt(ax, py + dy);
+            if (t >= 0 && t != Air && t != 5)
+            {
+                Send(new Tile { Action = TileAction.KillTile, TileX = (short)ax, TileY = (short)(py + dy), Value = 0, Style = 0 });
+                _tiles[Key(ax, py + dy)] = Air;
+                any = true;
+            }
+        }
+        if (any) Log($"dug through the wall at ({ax},{py}) dir {dir}");
+        return any;
+    }
+
     private async Task<bool> StepForward(int dir, CancellationToken ct)
     {
+        EnsureMapAround();
         SettleOnGround();
         int px = TileX(), py = TileY();
         int ahead = px + dir;
@@ -1484,6 +1630,14 @@ internal sealed class Bot
             }
             _py = startY;
             SendUpdate(0f, UpdatePlayerControlFlags.None);
+            return true;
+        }
+        // Nothing to stand on ahead for 8 tiles: it's a drop. A player just walks off it.
+        if (IsSolid(px, py + 1) && !IsSolid(ahead, py + 1) && !IsSolid(ahead, py + 2) && !IsSolid(ahead, py + 3))
+        {
+            Log($"walking off the edge at ({px},{py}) dir {dir}");
+            MoveStep(dir, 48f);
+            await Task.Delay(16, ct);
             return true;
         }
         Log($"step blocked at ({px},{py}) dir {dir}: ahead {TileAt(ahead, py)}/{TileAt(ahead, py - 1)} below {TileAt(ahead, py + 1)} next {TileAt(ahead + dir, py + 1)} under {TileAt(px, py + 1)}");
@@ -1739,12 +1893,12 @@ internal sealed class Bot
 
     private string ReplyFor(string text)
     {
-        string t = text.ToLowerInvariant();
+        string t = Norm(text);
         if (t.Contains("ازيك") || t.Contains("إزيك") || t.Contains("عامل ايه") || t.Contains("هاي") || t.Contains("hi") || t.Contains("hello"))
             return "hey! I am " + _name + ". " + _busy;
         if (t.Contains("بتعمل") || t.Contains("what"))
             return "I am " + _busy + ".";
-        if (t.Contains("تعالى") || t.Contains("يلا") || t.Contains("come"))
+        if (t.Contains("تعالي") || t.Contains("يلا") || t.Contains("come"))
             return "ok, coming to you. " + _busy;
         if (t.Contains("ساعد") || t.Contains("مساعدة") || t.Contains("help"))
             return "sure, tell me what you need and I will do it.";
@@ -1777,6 +1931,26 @@ internal sealed class Bot
         });
     }
 
+    // A real player dies, waits a moment and respawns at the world spawn point.
+    private void OnDeath(string reason)
+    {
+        if (_dead) return;
+        _dead = true;
+        _spawned = false;
+        _hp = 0;
+        _deaths++;
+        Log($"I died ({reason}), deaths={_deaths}");
+        Say("ow, I died. respawning in a moment.");
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(9000); } catch { }
+            if (!_dead) return;
+            _dead = false;
+            SendSpawn();
+            Log("respawned at the world spawn");
+        });
+    }
+
     private void SendSpawn()
     {
         if (_spawned) return;
@@ -1790,7 +1964,7 @@ internal sealed class Bot
             SpawnX = _spawnX,
             SpawnY = _spawnY,
             RespawnTimer = 0,
-            NumberOfDeathsPVE = 0,
+            NumberOfDeathsPVE = _deaths,
             NumberOfDeathsPVP = 0,
             Team = 0,
             SpawnContext = 0,
