@@ -259,6 +259,22 @@ internal sealed class Bot
             return;
         }
 
+        if (Environment.GetEnvironmentVariable("BOT_TEST_WEAPON") == "1")
+        {
+            await Task.Delay(9000, ct);   // let the server's own inventory sync land first
+            SendSlot(3, 3508, 1);
+            _inv[3] = (3508, 1, 0);
+            int ws = BestWeaponSlot(out short wid);
+            Log($"test: weapon slot {ws} id{wid} (expected 3 / 3508)");
+            var swW = DateTime.UtcNow;
+            while ((DateTime.UtcNow - swW).TotalSeconds < 25 && !ct.IsCancellationRequested)
+            {
+                if (!await FightNearest(ct)) await Task.Delay(800, ct);
+            }
+            Log($"test: weapon run done, selected={_selectedItem}");
+            return;
+        }
+
         if (Environment.GetEnvironmentVariable("BOT_TEST_POTION") == "1")
         {
             await Task.Delay(3000, ct);
@@ -632,7 +648,7 @@ internal sealed class Bot
             MovementFlags = UpdatePlayerMovementFlags.HasVelocity,
             MiscFlags1 = UpdatePlayerMiscFlags1.None,
             MiscFlags2 = UpdatePlayerMiscFlags2.None,
-            SelectedItem = 0,
+            SelectedItem = (byte)_selectedItem,
             PositionX = _px,
             PositionY = _py,
             VelocityX = vx,
@@ -682,6 +698,9 @@ internal sealed class Bot
     private static readonly string _password = Environment.GetEnvironmentVariable("BOT_PASSWORD") ?? "";
     private int _hp = 100, _maxHp = 100, _mp = 20, _maxMp = 20;
     private readonly Dictionary<int, (short item, short stack, byte prefix)> _inv = new();
+    // swords we know by item id (ids from the Terraria wiki item list), weakest first
+    private static readonly short[] WeaponTiers = { 24, 3507, 6, 881, 3508, 4, 3496, 3514, 3490, 3520, 3484, 653, 921, 656, 659, 1166, 989, 723, 483, 1185, 484, 482 };
+    private int _selectedItem = 0;
     private DateTime _potCdUntil = DateTime.MinValue;
     // potion id -> how much it restores
     private static readonly Dictionary<short, int> HealingPots = new() { { 28, 50 }, { 188, 100 }, { 499, 150 }, { 3544, 200 } };
@@ -1111,6 +1130,21 @@ internal sealed class Bot
         }
     }
 
+    // Pick the strongest sword in the bag, or slot 0 (the pickaxe) when we have none.
+    private int BestWeaponSlot(out short weaponId)
+    {
+        weaponId = 0;
+        int bestSlot = 0, bestRank = -1;
+        foreach (var kv in _inv)
+        {
+            if (kv.Key <= 0 || kv.Value.stack <= 0) continue;
+            int rank = Array.IndexOf(WeaponTiers, kv.Value.item);
+            if (rank > bestRank) { bestRank = rank; bestSlot = kv.Key; weaponId = kv.Value.item; }
+        }
+        if (bestRank < 0) { weaponId = 0; return 0; }
+        return bestSlot;
+    }
+
     // Drinking a potion is client-side in Terraria: we play the use animation, apply the heal
     // ourselves, tell the server our new hp/mana, tell everyone the heal number, then sync the
     // stack we used up.
@@ -1449,6 +1483,12 @@ internal sealed class Bot
         _busy = "fighting a monster that attacked me";
         Log($"goal: fight npc {enemy.Value.slot} at ({enemy.Value.x / 16f:F0},{enemy.Value.y / 16f:F0})");
         _fightingSlot = enemy.Value.slot;
+        int wpnSlot = BestWeaponSlot(out short wpnId);
+        if (wpnSlot != _selectedItem)
+        {
+            _selectedItem = wpnSlot;
+            Log(wpnId == 0 ? "weapon: no sword in the bag, swinging the pickaxe" : $"weapon: swinging id{wpnId} from slot {wpnSlot}");
+        }
         var sw = Stopwatch.StartNew();
         int swings = 0;
         try
@@ -1479,6 +1519,7 @@ internal sealed class Bot
         finally
         {
             _fightingSlot = -1;
+            _selectedItem = 0;   // back to the pickaxe for mining
             SendUpdate(0f, UpdatePlayerControlFlags.None);
             _lastFight = DateTime.UtcNow;
         }
