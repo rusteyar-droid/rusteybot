@@ -123,6 +123,7 @@ internal sealed class Bot
     private readonly Dictionary<byte, (float x, float y)> _otherPos = new();
     internal static volatile string LastState = "connecting";
     private static readonly bool _debugP13 = Environment.GetEnvironmentVariable("BOT_DEBUG_P13") == "1";
+    private static readonly bool _debugPkts = Environment.GetEnvironmentVariable("BOT_DEBUG_PKTS") == "1";
     private volatile bool _autonomy = Environment.GetEnvironmentVariable("BOT_AUTONOMY") == "1";
     private readonly List<string> _owners = (Environment.GetEnvironmentVariable("BOT_OWNER") ?? "")
         .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
@@ -239,11 +240,13 @@ internal sealed class Bot
                         if (ownerHere && _otherPos.TryGetValue(oslot, out var op))
                         {
                             int otx = (int)Math.Floor(op.x / 16f);
+                            int oty = (int)Math.Floor(op.y / 16f);
                             int dist = otx - TileX();
-                            if (Math.Abs(dist) > 10)
+                            int dy = oty - TileY();
+                            if (Math.Abs(dist) > 6 || Math.Abs(dy) > 8)
                             {
                                 _busy = "following abaaty";
-                                Log($"goal: follow owner, {dist} tiles away at ({otx})");
+                                Log($"goal: follow owner, {dist} tiles away at ({otx},{oty})");
                                 int dir = dist > 0 ? +1 : -1;
                                 for (int st = 0; st < 6 && !ct.IsCancellationRequested; st++)
                                 {
@@ -253,6 +256,34 @@ internal sealed class Bot
                                 SendUpdate(0f, UpdatePlayerControlFlags.None);
                                 continue;
                             }
+                            // Imitation: join in whatever abaaty is working on around them.
+                            var otree = FindTree(otx, oty, 8);
+                            if (otree != null && Math.Abs(otree.Value.x - TileX()) <= 9)
+                            {
+                                _busy = "chopping next to abaaty";
+                                Log($"goal: imitate - chop tree at ({otree.Value.x},{otree.Value.y}) near abaaty ({otx},{oty})");
+                                await ChopTree(otree.Value.x, otree.Value.y, ct);
+                                continue;
+                            }
+                            var oore = FindOre(otx, oty, 6);
+                            if (oore != null && Math.Abs(oore.Value.x - TileX()) <= 9)
+                            {
+                                _busy = "mining next to abaaty";
+                                Log($"goal: imitate - mine ore at ({oore.Value.x},{oore.Value.y}) near abaaty ({otx},{oty})");
+                                await MineTo(oore.Value.x, oore.Value.y, ct);
+                                continue;
+                            }
+                            if (dy > 6 && Math.Abs(dist) <= 3)
+                            {
+                                _busy = "digging down to abaaty";
+                                Log($"goal: imitate - abaaty is {dy} tiles below, digging down to him");
+                                await DigShaft(ct);
+                                continue;
+                            }
+                            _busy = "standing near abaaty";
+                            SendUpdate(0f, UpdatePlayerControlFlags.None);
+                            try { await Task.Delay(600, ct); } catch { return; }
+                            continue;
                         }
                         _busy = "standing still, waiting for orders";
                         SendUpdate(0f, UpdatePlayerControlFlags.None);
@@ -525,10 +556,18 @@ internal sealed class Bot
         return new BinaryReader(new MemoryStream(padded, 0, padded.Length));
     }
 
+    private static readonly string _password = Environment.GetEnvironmentVariable("BOT_PASSWORD") ?? "";
+
     private void HandlePacket(byte id, byte[] frame)
     {
         int payloadLen = frame.Length - 1;
-        if (id != 13 && id != 10 && id != 11 && id != 20 && id != 23 && id != 27 && id != 82 && id != 5 && id != 32 && id != 49)
+        if (id == (byte)PacketTypes.PasswordRequired)
+        {
+            Log(_password.Length > 0 ? "server wants a password, sending it" : "server wants a password but BOT_PASSWORD is empty");
+            Send(new PasswordSend { Password = _password });
+            return;
+        }
+        if (_debugPkts && id != 13 && id != 10 && id != 11 && id != 20 && id != 23 && id != 27 && id != 82 && id != 5 && id != 32 && id != 49)
             Log($"<- {PktName(id)} (payload {payloadLen}b)");
 
         switch (id)
