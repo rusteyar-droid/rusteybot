@@ -259,6 +259,21 @@ internal sealed class Bot
             return;
         }
 
+        if (Environment.GetEnvironmentVariable("BOT_TEST_POTION") == "1")
+        {
+            await Task.Delay(3000, ct);
+            _hp = 40;
+            Send(new PlayerHp { PlayerId = _slot, Hp = 40, MaxHp = (short)_maxHp });
+            SendSlot(2, 188, 3);
+            _inv[2] = (188, 3, 0);
+            await Task.Delay(800, ct);
+            Log($"test: hp forced to {_hp}, potion id188 x3 in slot 2");
+            TryDrinkPotion(true);
+            await Task.Delay(2500, ct);
+            Log($"test: after drink hp={_hp} slot2={(_inv.TryGetValue(2, out var s2) ? "x" + s2.stack : "empty")}");
+            return;
+        }
+
         // Planner: pick its own goal from the decoded map instead of following orders.
         // Goals: chop wood, explore the surface for more trees, mine ore it can see,
         // dig a shaft when it has wood, and climb back out when it has gone too deep.
@@ -329,13 +344,15 @@ internal sealed class Bot
                                 continue;
                             }
                             _busy = "standing near abaaty";
-                            TryPickup();
+                            TryDrinkPotion();
+                    TryPickup();
                             SendUpdate(0f, UpdatePlayerControlFlags.None);
                             try { await Task.Delay(600, ct); } catch { return; }
                             continue;
                         }
                         _busy = "standing still, waiting for orders";
-                        TryPickup();
+                        TryDrinkPotion();
+                    TryPickup();
                         SendUpdate(0f, UpdatePlayerControlFlags.None);
                         try { await Task.Delay(800, ct); } catch { return; }
                         continue;
@@ -356,6 +373,7 @@ internal sealed class Bot
                     }
                     var tree = FindTree(px, py, 70);
                     var ore = tree == null ? FindOre(px, py, 30) : null;
+                    TryDrinkPotion();
                     TryPickup();
                     if (_dug.Count > 0) await RefillDug(ct);
                     if (tree != null)
@@ -428,6 +446,15 @@ internal sealed class Bot
         if (t.Contains("hp") || t.Contains("health") || t.Contains("mana") || t.Contains("صحت") || t.Contains("حيات") || t.Contains("مانا") || t.Contains("دمي"))
         {
             Say($"hp {_hp}/{_maxHp} mana {_mp}/{_maxMp}");
+            return;
+        }
+        if (t.Contains("اشرب") || t.Contains("بوشن") || t.Contains("potion") || t.Contains("drink"))
+        {
+            int bHp = _hp, bMp = _mp;
+            TryDrinkPotion(true);
+            Say(_hp != bHp ? $"drank a healing potion, hp {_hp}/{_maxHp}."
+                : _mp != bMp ? $"drank a mana potion, mana {_mp}/{_maxMp}."
+                : "I have no potion in my bag right now.");
             return;
         }
         if (t.Contains("اقتل") || t.Contains("هاجم") || t.Contains("kill") || t.Contains("attack") || t.Contains("fight"))
@@ -655,6 +682,10 @@ internal sealed class Bot
     private static readonly string _password = Environment.GetEnvironmentVariable("BOT_PASSWORD") ?? "";
     private int _hp = 100, _maxHp = 100, _mp = 20, _maxMp = 20;
     private readonly Dictionary<int, (short item, short stack, byte prefix)> _inv = new();
+    private DateTime _potCdUntil = DateTime.MinValue;
+    // potion id -> how much it restores
+    private static readonly Dictionary<short, int> HealingPots = new() { { 28, 50 }, { 188, 100 }, { 499, 150 }, { 3544, 200 } };
+    private static readonly Dictionary<short, int> ManaPots = new() { { 189, 50 }, { 110, 100 }, { 500, 200 }, { 3546, 300 } };
     private static int _netItemId = 400;
     private readonly Dictionary<int, (float x, float y, int type, int stack)> _ground = new();
     private DateTime _lastPickupTry = DateTime.MinValue;
@@ -1078,6 +1109,47 @@ internal sealed class Bot
             Log($"picked up #{kv.Key} id{kv.Value.type} x{kv.Value.stack} into slot {free}");
             break;   // one claim per tick: a burst of them looks like packet flooding and gets us kicked
         }
+    }
+
+    // Drinking a potion is client-side in Terraria: we play the use animation, apply the heal
+    // ourselves, tell the server our new hp/mana, tell everyone the heal number, then sync the
+    // stack we used up.
+    private void TryDrinkPotion(bool force = false)
+    {
+        if (DateTime.UtcNow < _potCdUntil) return;
+        if (_maxHp <= 0) return;
+        bool needHp = force ? _hp < _maxHp : _hp < _maxHp * 0.45f;
+        bool needMp = force ? _mp < _maxMp : _mp < _maxMp * 0.4f;
+        if (!needHp && !needMp) return;
+        short slot = -1; short item = 0; int amount = 0; bool mana = false;
+        foreach (var kv in _inv)
+        {
+            if (kv.Key <= 0 || kv.Value.stack <= 0) continue;
+            if (needHp && HealingPots.TryGetValue(kv.Value.item, out var h)) { slot = (short)kv.Key; item = kv.Value.item; amount = h; mana = false; break; }
+            if (needMp && ManaPots.TryGetValue(kv.Value.item, out var m)) { slot = (short)kv.Key; item = kv.Value.item; amount = m; mana = true; break; }
+        }
+        if (slot < 0) return;
+        Send(new PlayerAnimation { PlayerId = _slot, ItemRotation = 0f, ItemAnimation = 17, ItemAnimationMax = 17 });
+        Send(new ItemUseSound { PlayerId = _slot });
+        if (mana)
+        {
+            _mp = Math.Min(_maxMp, _mp + amount);
+            Send(new PlayerMana { PlayerId = _slot, Mana = (short)_mp, MaxMana = (short)_maxMp });
+            Send(new EffectMana { PlayerId = _slot, ManaAmount = (short)amount });
+            _potCdUntil = DateTime.UtcNow.AddSeconds(2);
+        }
+        else
+        {
+            _hp = Math.Min(_maxHp, _hp + amount);
+            Send(new PlayerHp { PlayerId = _slot, Hp = (short)_hp, MaxHp = (short)_maxHp });
+            Send(new EffectHeal { PlayerId = _slot, HealAmount = (short)amount });
+            _potCdUntil = DateTime.UtcNow.AddSeconds(62);   // potion sickness
+        }
+        var cur = _inv[slot];
+        short left = (short)(cur.stack - 1);
+        if (left <= 0) _inv.Remove(slot); else _inv[slot] = (cur.item, left, cur.prefix);
+        SendSlot((byte)slot, left <= 0 ? (short)0 : cur.item, left <= 0 ? (short)0 : left, cur.prefix);
+        Log($"drank potion id{item} slot{slot} -> hp {_hp}/{_maxHp} mana {_mp}/{_maxMp}");
     }
 
     private async Task<int> RefillDug(CancellationToken ct)
