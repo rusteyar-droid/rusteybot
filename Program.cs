@@ -8,10 +8,12 @@ namespace TerrariaBot;
 
 internal static class Program
 {
+    internal static volatile bool JoinNow;
+
     private static async Task<int> Main(string[] args)
     {
-        string host = args.Length > 0 ? args[0] : "127.0.0.1";
-        int port = args.Length > 1 ? int.Parse(args[1]) : 7777;
+        string host = args.Length > 0 ? args[0] : (Environment.GetEnvironmentVariable("BOT_HOST") ?? "127.0.0.1");
+        int port = args.Length > 1 ? int.Parse(args[1]) : int.Parse(Environment.GetEnvironmentVariable("BOT_PORT") ?? "7777");
         string name = args.Length > 2 ? args[2] : "RusteyBot";
 
         var cts = new CancellationTokenSource();
@@ -33,10 +35,18 @@ internal static class Program
                         {
                             using var st = c.GetStream();
                             var buf = new byte[1024];
-                            await st.ReadAsync(buf, 0, buf.Length, cts.Token);
-                            var head = Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
+                            int n = await st.ReadAsync(buf, 0, buf.Length, cts.Token);
+                            string req = Encoding.UTF8.GetString(buf, 0, n);
+                            string body = "ok";
+                            if (req.StartsWith("GET /join"))
+                            {
+                                JoinNow = true;
+                                body = Bot.LastState == "in world" ? "already-in-world" : "join-requested";
+                                Console.WriteLine($"[join] request -> {body} (state {Bot.LastState})");
+                            }
+                            var head = Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
                             await st.WriteAsync(head, 0, head.Length, cts.Token);
-                            await st.WriteAsync(new byte[] { 0x6F, 0x6B }, 0, 2, cts.Token);
+                            await st.WriteAsync(Encoding.UTF8.GetBytes(body), 0, body.Length, cts.Token);
                             await st.FlushAsync(cts.Token);
                         }
                         catch { }
@@ -47,16 +57,26 @@ internal static class Program
 
         while (!cts.IsCancellationRequested)
         {
-            try
+            using (var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
-                var bot = new Bot(host, port, name);
-                await bot.RunAsync(cts.Token);
+                try
+                {
+                    var bot = new Bot(host, port, name);
+                    await bot.RunAsync(sessionCts.Token);
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex) { Console.WriteLine($"[reconnect] {ex.GetType().Name}: {ex.Message}"); }
+                sessionCts.Cancel();
             }
-            catch (OperationCanceledException) { break; }
-            catch (Exception ex) { Console.WriteLine($"[reconnect] {ex.GetType().Name}: {ex.Message}"); }
             if (cts.IsCancellationRequested) break;
+            if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
             Console.WriteLine("[reconnect] reconnecting in 45s...");
-            try { await Task.Delay(45000, cts.Token); } catch { break; }
+            for (int i = 0; i < 45; i++)
+            {
+                if (cts.IsCancellationRequested) return 0;
+                if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); break; }
+                try { await Task.Delay(1000, cts.Token); } catch { return 0; }
+            }
         }
         return 0;
     }
@@ -101,6 +121,7 @@ internal sealed class Bot
     private readonly Dictionary<byte, string> _names = new();
     private readonly HashSet<string> _greeted = new();
     private readonly Dictionary<byte, (float x, float y)> _otherPos = new();
+    internal static volatile string LastState = "connecting";
     private static readonly bool _debugP13 = Environment.GetEnvironmentVariable("BOT_DEBUG_P13") == "1";
     private volatile bool _autonomy = Environment.GetEnvironmentVariable("BOT_AUTONOMY") == "1";
     private readonly List<string> _owners = (Environment.GetEnvironmentVariable("BOT_OWNER") ?? "")
@@ -153,6 +174,7 @@ internal sealed class Bot
     public async Task RunAsync(CancellationToken ct)
     {
         _tcp = new TcpClient { NoDelay = true };
+        LastState = "connecting";
         Log($"connecting {_host}:{_port} ...");
         await _tcp.ConnectAsync(_host, _port, ct);
         _stream = _tcp.GetStream();
@@ -199,6 +221,11 @@ internal sealed class Bot
                 if (!await _actionLock.WaitAsync(0)) { try { await Task.Delay(700, ct); } catch { return; } continue; }
                 try
                 {
+                    if (!_spawned)
+                    {
+                        try { await Task.Delay(500, ct); } catch { return; }
+                        continue;
+                    }
                     if (!_autonomy)
                     {
                         _busy = "standing still, waiting for orders";
@@ -733,6 +760,18 @@ internal sealed class Bot
         SendUpdate(speed * dir, flags);
     }
 
+    private async Task MoveYSmooth(float dy, CancellationToken ct)
+    {
+        int steps = Math.Max(1, (int)Math.Ceiling(Math.Abs(dy) / 4f));
+        float step = dy / steps;
+        for (int i = 0; i < steps && !ct.IsCancellationRequested; i++)
+        {
+            _py += step;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            await Task.Delay(20, ct);
+        }
+    }
+
     private bool PlayerNear(int tx, int ty, int radius)
     {
         foreach (var kv in _otherPos)
@@ -778,9 +817,7 @@ internal sealed class Bot
             if (IsSolid(ahead, py + 1 + d))
             {
                 MoveStep(dir, 48f);
-                _py += 16f * d;
-                SendUpdate(0f, UpdatePlayerControlFlags.None);
-                await Task.Delay(80, ct);
+                await MoveYSmooth(16f * d, ct);
                 return true;
             }
         }
@@ -957,7 +994,7 @@ internal sealed class Bot
             int px = TileX(), py = TileY();
             if (py - _spawnY <= 2) { Log($"climbed out at ({px},{py})"); break; }
             for (int dy = 1; dy <= 3; dy++) await KillTileAt(px, py - dy, ct);
-            _py -= 16f;
+            await MoveYSmooth(-16f, ct);
             SendUpdate(0f, UpdatePlayerControlFlags.ControlJump);
             await Task.Delay(110, ct);
         }
@@ -991,12 +1028,12 @@ internal sealed class Bot
             {
                 await KillTileAt(cx, cy + 2, ct);
                 await KillTileAt(cx, cy + 3, ct);
-                _py += 16f;
+                await MoveYSmooth(16f, ct);
             }
             else
             {
                 for (int dy = 1; dy <= 3; dy++) await KillTileAt(cx, cy - dy, ct);
-                _py -= 16f;
+                await MoveYSmooth(-16f, ct);
             }
             SendUpdate(0f, UpdatePlayerControlFlags.None);
             await Task.Delay(120, ct);
@@ -1028,9 +1065,8 @@ internal sealed class Bot
             await KillTileAt(cx, cy + 2, ct);
             await KillTileAt(cx, cy + 3, ct);
             Log($"shaft: cleared column x={cx} rows {cy + 2}-{cy + 3}");
-            _py += 32f;
-            SendUpdate(0f, UpdatePlayerControlFlags.None);
-            await Task.Delay(200, ct);
+            await MoveYSmooth(32f, ct);
+            await Task.Delay(120, ct);
             if (FindOre(cx, TileY(), 8) != null) { Log($"shaft: ore spotted at depth {TileY() - _spawnY}"); return; }
         }
         int dir = _preferRight ? +1 : -1;
@@ -1086,6 +1122,7 @@ internal sealed class Bot
     {
         if (_spawned) return;
         _spawned = true;
+        LastState = "in world";
         _px = _spawnX * 16f + 8f;
         _py = _spawnY * 16f - 42f;
         Send(new PlayerSpawn
