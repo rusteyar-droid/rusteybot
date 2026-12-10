@@ -228,6 +228,32 @@ internal sealed class Bot
                     }
                     if (!_autonomy)
                     {
+                        byte oslot = OwnerSlot();
+                        bool ownerHere = oslot != 255 && _otherPos.TryGetValue(oslot, out _);
+                        if (ownerHere && MonsterNearOwner())
+                        {
+                            _busy = "defending abaaty from a monster";
+                            Log("goal: defend owner - monster close to abaaty");
+                            if (await FightNearest(ct)) continue;
+                        }
+                        if (ownerHere && _otherPos.TryGetValue(oslot, out var op))
+                        {
+                            int otx = (int)Math.Floor(op.x / 16f);
+                            int dist = otx - TileX();
+                            if (Math.Abs(dist) > 10)
+                            {
+                                _busy = "following abaaty";
+                                Log($"goal: follow owner, {dist} tiles away at ({otx})");
+                                int dir = dist > 0 ? +1 : -1;
+                                for (int st = 0; st < 6 && !ct.IsCancellationRequested; st++)
+                                {
+                                    if (Math.Abs(((int)Math.Floor(op.x / 16f)) - TileX()) <= 6) break;
+                                    if (!await StepForward(dir, ct)) break;
+                                }
+                                SendUpdate(0f, UpdatePlayerControlFlags.None);
+                                continue;
+                            }
+                        }
                         _busy = "standing still, waiting for orders";
                         SendUpdate(0f, UpdatePlayerControlFlags.None);
                         try { await Task.Delay(800, ct); } catch { return; }
@@ -316,6 +342,29 @@ internal sealed class Bot
     {
         var t = text.Trim();
         Log($"command: {t}");
+        if (t.Contains("اقتل") || t.Contains("هاجم") || t.Contains("kill") || t.Contains("attack") || t.Contains("fight"))
+        {
+            Say("ok, hunting nearby monsters.");
+            _ = Task.Run(async () =>
+            {
+                var deadline = DateTime.UtcNow.AddSeconds(45);
+                Log("command: hunt monsters");
+                while (DateTime.UtcNow < deadline)
+                {
+                    if (!await _actionLock.WaitAsync(0)) { await Task.Delay(300); continue; }
+                    try
+                    {
+                        if (!_spawned) break;
+                        bool fought = await FightNearest(CancellationToken.None);
+                        if (!fought) { await Task.Delay(400); }
+                    }
+                    catch (Exception ex) { Log($"hunt error: {ex.Message}"); }
+                    finally { _actionLock.Release(); }
+                }
+                Log($"hunt done, kills {_kills}");
+            });
+            return;
+        }
         if (t.Contains("العب لوحدك") || t.Contains("العب") || t.Contains("play") || t.Contains("autonomy"))
         {
             _autonomy = true;
@@ -388,6 +437,36 @@ internal sealed class Bot
             Log($"mined ({tx},{ty})");
         }
         finally { _actionLock.Release(); }
+    }
+
+    private void SendRaw(byte[] payload)
+    {
+        int total = payload.Length + 2;
+        var bytes = new byte[total];
+        bytes[0] = (byte)(total & 0xFF);
+        bytes[1] = (byte)((total >> 8) & 0xFF);
+        Array.Copy(payload, 0, bytes, 2, payload.Length);
+        lock (_sendLock) { _stream!.Write(bytes, 0, bytes.Length); _stream.Flush(); }
+        Log($"  -> raw id{payload[0]} ({bytes.Length}b)");
+    }
+
+    private void SendSlot(byte slot, short itemType, short stack, byte prefix = 0)
+    {
+        var b = new byte[9];
+        b[0] = 5;                                       // PlayerInventorySlot
+        b[1] = _slot;                                   // player
+        BitConverter.GetBytes((short)slot).CopyTo(b, 2); // slot is int16 in 1.4.6.2
+        BitConverter.GetBytes(itemType).CopyTo(b, 4);
+        b[6] = prefix;
+        BitConverter.GetBytes(stack).CopyTo(b, 7);
+        SendRaw(b);
+    }
+
+    private void SendInventory()
+    {
+        SendSlot(0, 3509, 1);   // copper pickaxe: the server deals 0 damage when the slot is empty
+        SendSlot(1, 0, 0);
+        SendSlot(2, 0, 0);
     }
 
     private void SendUpdate(float vx, UpdatePlayerControlFlags flags)
@@ -618,8 +697,10 @@ internal sealed class Bot
                 {
                     if (payloadLen >= 6)
                     {
-                        int slot = BitConverter.ToInt16(frame, 1);
-                        int dmg = BitConverter.ToInt16(frame, 4);
+                        // 1.4.6.2 StrikeNPC layout: npcIndex(byte) @1, dir(byte) @2, damage(int16) @3, knockback(float) @5
+                        int slot = frame[1];
+                        int dmg = BitConverter.ToInt16(frame, 3);
+                        if (_debugNpc) Log($"p28 hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 14))}");
                         if (_fightingSlot == slot) Log($"hit npc {slot} for {dmg} damage");
                     }
                 }
@@ -643,6 +724,11 @@ internal sealed class Bot
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
+            case 5: // PlayerSlot (server -> client): learn the exact layout for our own inventory sync
+            {
+                if (_debugP13) Log($"p5 hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 12))}");
+                break;
+            }
             case 13: // player update broadcast: positions of every other player (1.4.6.2 layout)
             {
                 if (_debugP13) Log($"p13 slot={(frame.Length > 2 ? frame[1] : -1)} hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 40))}");
@@ -784,6 +870,39 @@ internal sealed class Bot
             SendUpdate(0f, UpdatePlayerControlFlags.None);
             await Task.Delay(20, ct);
         }
+    }
+
+    private byte OwnerSlot()
+    {
+        if (_owners.Count == 0) return 255;
+        foreach (var kv in _names)
+        {
+            if (kv.Key == _slot) continue;
+            foreach (var o in _owners)
+                if (string.Equals(o, kv.Value, StringComparison.OrdinalIgnoreCase)) return kv.Key;
+        }
+        return 255;
+    }
+
+    private bool OwnerNear(int tx, int ty, int radius)
+    {
+        byte os = OwnerSlot();
+        if (os == 255 || !_otherPos.TryGetValue(os, out var p)) return false;
+        int ox = (int)Math.Floor(p.x / 16f), oy = (int)Math.Floor(p.y / 16f);
+        return Math.Abs(ox - tx) <= radius && Math.Abs(oy - ty) <= radius;
+    }
+
+    private bool MonsterNearOwner()
+    {
+        byte os = OwnerSlot();
+        if (os == 255 || !_otherPos.TryGetValue(os, out var p)) return false;
+        foreach (var kv in _npcs)
+        {
+            if (Environment.TickCount64 - kv.Value.seen > 2000) continue;
+            float dx = kv.Value.x - p.x, dy = kv.Value.y - p.y;
+            if (dx * dx + dy * dy < 192f * 192f) return true;
+        }
+        return false;
     }
 
     private bool PlayerNear(int tx, int ty, int radius)
@@ -935,7 +1054,8 @@ internal sealed class Bot
             double d = Math.Sqrt((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy));
             bool hunting = target == _slot;
             bool closeAndMoving = d < 5 * 16.0 && speed > 25f;
-            if (!hunting && !closeAndMoving) continue;
+            bool nearby = d < 12 * 16.0;
+            if (!hunting && !closeAndMoving && !nearby) continue;
             if (d > radius * 16.0) continue;
             if (d < bestD) { bestD = d; best = (kv.Key, nx, ny); }
         }
@@ -1150,6 +1270,18 @@ internal sealed class Bot
             NumberOfDeathsPVP = 0,
             Team = 0,
             SpawnContext = 0,
+        });
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(700);
+                SendInventory();
+                await Task.Delay(2500);
+                SendInventory();
+                Log("inventory synced (slot 0 = copper pickaxe)");
+            }
+            catch (Exception ex) { Log($"inventory sync error: {ex.Message}"); }
         });
     }
 }
