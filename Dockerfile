@@ -10,4 +10,4 @@ WORKDIR /app
 COPY --from=build /app .
 ENV PORT=7860
 ENV BOT_OWNER=
-CMD ["dotnet", "TerrariaBot.dll", "168.119.78.155", "20225", "RusteyBot"]
+CMD ["dotnet", "TerrariaBot.dll", "168.119.78.155", "20225", "Kareem"]
