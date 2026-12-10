@@ -72,9 +72,9 @@ internal static class Program
             while (!cts.IsCancellationRequested)
             {
                 try { await Task.Delay(TimeSpan.FromMinutes(mins), cts.Token); } catch { return; }
-                if ((DateTime.UtcNow - Bot.LastOtherPlayer).TotalMinutes > 60)
+                if (!Bot.InWarmWindow() && (DateTime.UtcNow - Bot.LastOtherPlayer).TotalMinutes > 60)
                 {
-                    Console.WriteLine("[keepalive] no player for over an hour, pulse is off");
+                    Console.WriteLine("[keepalive] outside the evening window and no player for an hour, pulse is off");
                     continue;
                 }
                 try
@@ -1162,6 +1162,17 @@ internal sealed class Bot
             Log($"picked up #{kv.Key} id{kv.Value.type} x{kv.Value.stack} into slot {free}");
             break;   // one claim per tick: a burst of them looks like packet flooding and gets us kicked
         }
+    }
+
+    // The owner plays in the evening: keep the service warm from 18:00 to 08:00 Cairo time,
+    // and outside those hours only while a real player was seen in the last hour.
+    internal static bool InWarmWindow()
+    {
+        DateTime now;
+        try { now = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById("Africa/Cairo")); }
+        catch { now = DateTime.UtcNow.AddHours(2); }
+        double h = now.Hour + now.Minute / 60.0;
+        return h >= 18.0 || h < 8.0;
     }
 
     // Pick the strongest sword in the bag, or slot 0 (the pickaxe) when we have none.
