@@ -81,6 +81,9 @@ internal sealed class Bot
     };
 
     private const ushort Air = 0xFFFF;
+    private readonly HashSet<long> _skip = new();
+    private bool _preferRight = true;
+    private DateTime _skipReset = DateTime.UtcNow;
     private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
     private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
@@ -177,21 +180,54 @@ internal sealed class Bot
                 if (!await _actionLock.WaitAsync(0)) { try { await Task.Delay(700, ct); } catch { return; } continue; }
                 try
                 {
+                    if ((DateTime.UtcNow - _skipReset).TotalSeconds > 90) { _skip.Clear(); _skipReset = DateTime.UtcNow; }
                     int px = (int)Math.Floor(_px / 16f);
                     int py = (int)Math.Floor(_py / 16f);
                     var tree = FindTree(px, py, 80);
                     if (tree == null)
                     {
-                        Log("no tree in range, exploring");
-                        var sw0 = Stopwatch.StartNew();
-                        while (sw0.Elapsed.TotalSeconds < 5 && !ct.IsCancellationRequested)
+                        Log($"no tree in range, digging down from ({px},{py})");
+                        int cx = px, cy = py;
+                        for (int step = 0; step < 4 && !ct.IsCancellationRequested; step++)
                         {
-                            _px += (48f / 60f) * exploreDir;
-                            SendUpdate(48f * exploreDir, exploreDir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
-                            await Task.Delay(16, ct);
+                            for (int dy = 1; dy <= 2; dy++)
+                                for (int dx = -1; dx <= 1; dx++)
+                                {
+                                    int tx2 = cx + dx, ty2 = cy + dy;
+                                    if (!IsSolid(tx2, ty2)) continue;
+                                    Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx2, TileY = (short)ty2, Value = 0, Style = 0 });
+                                    _tiles[Key(tx2, ty2)] = Air;
+                                    await Task.Delay(90, ct);
+                                }
+                            _py += 32f;
+                            cy += 2;
+                            SendUpdate(0f, UpdatePlayerControlFlags.None);
+                            await Task.Delay(220, ct);
+                            if (FindTree(cx, cy, 60) != null) break;
+                            for (int hstep = 0; hstep < 90 && !ct.IsCancellationRequested; hstep++)
+                            {
+                                int ax = cx + exploreDir;
+                                int bodyY = cy - 1;
+                                if (IsSolid(ax, bodyY) || IsSolid(ax, bodyY - 1))
+                                {
+                                    for (int dy2 = 0; dy2 < 2; dy2++)
+                                    {
+                                        int yy = bodyY - dy2;
+                                        if (!IsSolid(ax, yy)) continue;
+                                        Send(new Tile { Action = TileAction.KillTile, TileX = (short)ax, TileY = (short)yy, Value = 0, Style = 0 });
+                                        _tiles[Key(ax, yy)] = Air;
+                                        await Task.Delay(90, ct);
+                                    }
+                                }
+                                _px += (48f / 60f) * exploreDir;
+                                cx = (int)Math.Floor(_px / 16f);
+                                SendUpdate(48f * exploreDir, exploreDir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
+                                await Task.Delay(16, ct);
+                            }
+                            SendUpdate(0f, UpdatePlayerControlFlags.None);
                         }
-                        SendUpdate(0f, UpdatePlayerControlFlags.None);
                         exploreDir = -exploreDir;
+                        Log($"dug to ({cx},{cy})");
                         continue;
                     }
                     int tx = tree.Value.x, ty = tree.Value.y;
@@ -202,11 +238,55 @@ internal sealed class Bot
                         int cur = (int)Math.Floor(_px / 16f);
                         if (Math.Abs(cur - tx) <= 1) break;
                         int dir = tx > cur ? +1 : -1;
+                        int ahead = cur + dir;
+                        int bodyY = (int)Math.Floor(_py / 16f);
+                        if (IsSolid(ahead, bodyY) || IsSolid(ahead, bodyY - 1))
+                        {
+                            for (int dy = 0; dy < 2; dy++)
+                            {
+                                int yy = bodyY - dy;
+                                if (!IsSolid(ahead, yy)) continue;
+                                Send(new Tile { Action = TileAction.KillTile, TileX = (short)ahead, TileY = (short)yy, Value = 0, Style = 0 });
+                                _tiles[Key(ahead, yy)] = Air;
+                                await Task.Delay(100, ct);
+                            }
+                            Log($"mined through at ({ahead},{bodyY})");
+                        }
+                        if (TileAt(ahead, bodyY + 1) == Air && TileAt(ahead, bodyY) == Air)
+                        {
+                            if (TileAt(ahead + dir, bodyY + 1) == Air && TileAt(ahead + 2 * dir, bodyY + 1) == Air)
+                            {
+                                Log($"gap too wide at ({ahead},{bodyY}), skipping goal ({tx},{ty})");
+                                _skip.Add(Key(tx, ty));
+                                _preferRight = !_preferRight;
+                                break;
+                            }
+                            Log($"jumping gap at ({ahead},{bodyY})");
+                            float startY = _py;
+                            for (int i = 1; i <= 26 && !ct.IsCancellationRequested; i++)
+                            {
+                                _py = startY - (float)(Math.Sin(Math.PI * i / 26.0) * 44.0);
+                                _px += (48f / 60f) * dir;
+                                SendUpdate(48f * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
+                                await Task.Delay(16, ct);
+                            }
+                            _py = startY;
+                            SendUpdate(0f, UpdatePlayerControlFlags.None);
+                            continue;
+                        }
                         _px += (48f / 60f) * dir;
                         SendUpdate(48f * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
                         await Task.Delay(16, ct);
                     }
                     SendUpdate(0f, UpdatePlayerControlFlags.None);
+                    int curNow = (int)Math.Floor(_px / 16f);
+                    if (Math.Abs(curNow - tx) > 2)
+                    {
+                        Log($"unreachable tree ({tx},{ty}), switching direction");
+                        _skip.Add(Key(tx, ty));
+                        _preferRight = !_preferRight;
+                        continue;
+                    }
                     for (int pass = 0; pass < 5 && !ct.IsCancellationRequested; pass++)
                     {
                         bool any = false;
@@ -491,6 +571,18 @@ internal sealed class Bot
                 break;
             }
 
+            case 17: // tile change broadcast: keep the map fresh
+                try
+                {
+                    var tl = new Tile(Body(frame, payloadLen));
+                    if (tl.Action == TileAction.KillTile || tl.Action == TileAction.KillTileNoItem)
+                        _tiles[Key(tl.TileX, tl.TileY)] = Air;
+                    else if (tl.Action == TileAction.PlaceTile)
+                        _tiles[Key(tl.TileX, tl.TileY)] = (ushort)tl.Value;
+                }
+                catch { }
+                break;
+
             case 10:
                 try { ReadSection(frame, payloadLen); }
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
@@ -563,12 +655,13 @@ internal sealed class Bot
     {
         for (int d = 1; d <= radius; d++)
         {
-            for (int sgn = 0; sgn < 2; sgn++)
+            for (int s2 = 0; s2 < 2; s2++)
             {
+                int sgn = (_preferRight ? s2 : 1 - s2);
                 int tx = px + (sgn == 0 ? d : -d);
                 for (int ty = py + 1; ty >= py - 25; ty--)
                 {
-                    if (TileAt(tx, ty) == 5)
+                    if (TileAt(tx, ty) == 5 && !_skip.Contains(Key(tx, ty)))
                     {
                         int lowest = ty;
                         while (TileAt(tx, lowest + 1) == 5) lowest++;
