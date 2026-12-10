@@ -55,6 +55,32 @@ internal static class Program
             });
         }
 
+        // Render's free web service sleeps after 15 minutes with no incoming requests, and that
+        // kills the Terraria session. Ping our own URL every 8 minutes so there is always traffic.
+        _ = Task.Run(async () =>
+        {
+            string baseUrl = Environment.GetEnvironmentVariable("RENDER_EXTERNAL_URL") ?? "";
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                string p = Environment.GetEnvironmentVariable("PORT") ?? "0";
+                if (p == "0") return;
+                baseUrl = "http://127.0.0.1:" + p;
+            }
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(25) };
+            string url = baseUrl.TrimEnd('/') + "/health";
+            double mins = double.TryParse(Environment.GetEnvironmentVariable("KEEPALIVE_MINUTES"), out var km) && km > 0 ? km : 8;
+            while (!cts.IsCancellationRequested)
+            {
+                try { await Task.Delay(TimeSpan.FromMinutes(mins), cts.Token); } catch { return; }
+                try
+                {
+                    var resp = await http.GetAsync(url);
+                    Console.WriteLine($"[keepalive] GET {url} -> {(int)resp.StatusCode}");
+                }
+                catch (Exception ex) { Console.WriteLine($"[keepalive] GET {url} failed: {ex.Message}"); }
+            }
+        });
+
         DateTime sessionStart = DateTime.UtcNow;
         while (!cts.IsCancellationRequested)
         {
@@ -77,8 +103,8 @@ internal static class Program
             }
             if (cts.IsCancellationRequested) break;
             if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
-            int wait = (DateTime.UtcNow - sessionStart).TotalSeconds < 5 ? 90 : 45;
-            if (Bot.LastDisconnect.Contains("already on this server")) wait = 240;
+            int wait = (DateTime.UtcNow - sessionStart).TotalSeconds < 5 ? 30 : 15;
+            if (Bot.LastDisconnect.Contains("already on this server")) wait = 60;
             Console.WriteLine($"[reconnect] reconnecting in {wait}s...");
             for (int i = 0; i < wait; i++)
             {
