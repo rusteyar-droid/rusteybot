@@ -59,14 +59,19 @@ internal static class Program
         {
             using (var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
+                Bot? bot = null;
                 try
                 {
-                    var bot = new Bot(host, port, name);
+                    bot = new Bot(host, port, name);
                     await bot.RunAsync(sessionCts.Token);
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex) { Console.WriteLine($"[reconnect] {ex.GetType().Name}: {ex.Message}"); }
-                sessionCts.Cancel();
+                finally
+                {
+                    sessionCts.Cancel();
+                    bot?.Close();
+                }
             }
             if (cts.IsCancellationRequested) break;
             if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
@@ -346,6 +351,7 @@ internal sealed class Bot
                     var tree = FindTree(px, py, 70);
                     var ore = tree == null ? FindOre(px, py, 30) : null;
                     TryPickup();
+                    if (_dug.Count > 0) await RefillDug(ct);
                     if (tree != null)
                     {
                         _busy = "chopping wood right now";
@@ -439,6 +445,27 @@ internal sealed class Bot
                 }
                 Log($"hunt done, kills {_kills}");
             });
+            return;
+        }
+        if (t.Contains("تعالى") || t.Contains("come here") || t == "come" || t.Contains("اتبع") || t.Contains("follow me"))
+        {
+            byte os = OwnerSlot();
+            for (int w = 0; w < 10 && !(_otherPos.ContainsKey(os)); w++) { try { await Task.Delay(300, ct); } catch { break; } }
+            if (os == 255 || !_otherPos.TryGetValue(os, out var opc))
+            {
+                Say("I can't see you, come to me and ask again.");
+                return;
+            }
+            Say("on my way.");
+            int otxc = (int)Math.Floor(opc.x / 16f);
+            for (int st = 0; st < 40 && !ct.IsCancellationRequested; st++)
+            {
+                if (!_otherPos.TryGetValue(os, out var opn)) break;
+                int now = (int)Math.Floor(opn.x / 16f);
+                if (Math.Abs(now - TileX()) <= 2) break;
+                if (!await StepForward(now > TileX() ? +1 : -1, ct)) break;
+            }
+            Say("here I am.");
             return;
         }
         if (t.Contains("هات") || t.Contains("سلم") || t.Contains("give") || t.Contains("hand it") || t.Contains("hand over"))
@@ -537,6 +564,13 @@ internal sealed class Bot
         Log($"  -> raw id{payload[0]} ({bytes.Length}b)");
     }
 
+    public void Close()
+    {
+        try { _stream?.Close(); } catch { }
+        try { _tcp?.Close(); _tcp?.Dispose(); } catch { }
+        Log("connection closed");
+    }
+
     private void SendSlot(byte slot, short itemType, short stack, byte prefix = 0)
     {
         var b = new byte[9];
@@ -619,6 +653,7 @@ internal sealed class Bot
     private readonly Dictionary<int, (float x, float y, int type, int stack)> _ground = new();
     private DateTime _lastPickupTry = DateTime.MinValue;
     private readonly HashSet<int> _claimed = new();
+    private readonly List<(int x, int y)> _dug = new();
 
     private void HandlePacket(byte id, byte[] frame)
     {
@@ -987,6 +1022,7 @@ internal sealed class Bot
     private async Task GiveToOwner(CancellationToken ct)
     {
         byte oslot = OwnerSlot();
+        for (int w = 0; w < 10 && !(_otherPos.ContainsKey(oslot)); w++) { try { await Task.Delay(300, ct); } catch { break; } }
         if (oslot == 255 || !_otherPos.TryGetValue(oslot, out var op))
         {
             Say("I can't see you, come closer and ask again.");
@@ -1032,6 +1068,31 @@ internal sealed class Bot
             _ground.Remove(kv.Key);
             Log($"picked up #{kv.Key} id{kv.Value.type} x{kv.Value.stack} into slot {free}");
         }
+    }
+
+    private async Task<int> RefillDug(CancellationToken ct)
+    {
+        if (_dug.Count == 0) return 0;
+        int placed = 0;
+        foreach (var (dx, dy) in _dug.ToList())
+        {
+            if (TileAt(dx, dy) != Air) { _dug.Remove((dx, dy)); continue; }
+            if (Math.Abs(dx - TileX()) > 5 || Math.Abs(dy - TileY()) > 5) continue;
+            if (PlayerNear(dx, dy, 1)) continue;
+            var dirtSlot = _inv.Where(k => k.Value.item == 2 && k.Value.stack > 0).Select(k => (int?)k.Key).FirstOrDefault();
+            if (dirtSlot == null) break;
+            Send(new Tile { Action = TileAction.PlaceTile, TileX = (short)dx, TileY = (short)dy, Value = 0, Style = 0 });
+            _tiles[Key(dx, dy)] = 0;
+            var cur = _inv[dirtSlot.Value];
+            short left = (short)(cur.stack - 1);
+            if (left <= 0) _inv.Remove(dirtSlot.Value); else _inv[dirtSlot.Value] = (cur.item, left, cur.prefix);
+            SendSlot((byte)dirtSlot.Value, left <= 0 ? (short)0 : cur.item, left <= 0 ? (short)0 : left, cur.prefix);
+            _dug.Remove((dx, dy));
+            placed++;
+            await Task.Delay(120, ct);
+        }
+        if (placed > 0) Log($"refilled {placed} hole tile(s) with dirt");
+        return placed;
     }
 
     private static readonly string[] _cmdWords = { "kill", "attack", "fight", "stop", "wait", "stay", "play", "mine", "dig", "walk", "hp", "follow", "come",
@@ -1159,6 +1220,7 @@ internal sealed class Bot
         if (PlayerNear(x, y, 3)) { Log($"skip tile ({x},{y}): a player is right there"); return; }
         Send(new Tile { Action = TileAction.KillTile, TileX = (short)x, TileY = (short)y, Value = 0, Style = 0 });
         _tiles[Key(x, y)] = Air;
+        _dug.Add((x, y));
         await Task.Delay(90, ct);
     }
 
