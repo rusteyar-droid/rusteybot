@@ -55,11 +55,13 @@ internal static class Program
             });
         }
 
+        DateTime sessionStart = DateTime.UtcNow;
         while (!cts.IsCancellationRequested)
         {
             using (var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
             {
                 Bot? bot = null;
+                sessionStart = DateTime.UtcNow;
                 try
                 {
                     bot = new Bot(host, port, name);
@@ -75,8 +77,9 @@ internal static class Program
             }
             if (cts.IsCancellationRequested) break;
             if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
-            Console.WriteLine("[reconnect] reconnecting in 45s...");
-            for (int i = 0; i < 45; i++)
+            int wait = (DateTime.UtcNow - sessionStart).TotalSeconds < 5 ? 90 : 45;
+            Console.WriteLine($"[reconnect] reconnecting in {wait}s...");
+            for (int i = 0; i < wait; i++)
             {
                 if (cts.IsCancellationRequested) return 0;
                 if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); break; }
@@ -652,7 +655,7 @@ internal sealed class Bot
     private static int _netItemId = 400;
     private readonly Dictionary<int, (float x, float y, int type, int stack)> _ground = new();
     private DateTime _lastPickupTry = DateTime.MinValue;
-    private readonly HashSet<int> _claimed = new();
+    private readonly Dictionary<int, DateTime> _claimed = new();
     private readonly List<(int x, int y)> _dug = new();
 
     private void HandlePacket(byte id, byte[] frame)
@@ -1051,10 +1054,11 @@ internal sealed class Bot
         _lastPickupTry = DateTime.UtcNow;
         foreach (var kv in _ground.ToList())
         {
-            if (_claimed.Contains(kv.Key)) continue;
+            if (_claimed.TryGetValue(kv.Key, out var claimedAt) && (DateTime.UtcNow - claimedAt).TotalSeconds < 4) continue;
             float dx = kv.Value.x - _px, dy = kv.Value.y - _py;
-            if (Math.Abs(dx) > 56f || Math.Abs(dy) > 56f) continue;
-            _claimed.Add(kv.Key);
+            if (Math.Abs(dx) > 40f || Math.Abs(dy) > 40f) continue;
+            _claimed[kv.Key] = DateTime.UtcNow;
+            if (kv.Value.type <= 0 || kv.Value.type > 5500 || kv.Value.stack <= 0 || kv.Value.stack > 999) continue;
             var claim = new byte[3];
             claim[0] = 151;                                  // SyncItemDespawn: the reserved client reports the pickup
             BitConverter.GetBytes((short)kv.Key).CopyTo(claim, 1);
@@ -1062,11 +1066,13 @@ internal sealed class Bot
             // Terraria's inventory is client-authoritative: after reporting the pickup we put the
             // item in our own bag and sync the slot to the server.
             int free = 1;
-            while (_inv.ContainsKey(free) && free < 58) free++;
+            while (_inv.ContainsKey(free) && free < 40) free++;
+            if (free >= 40) continue;
             _inv[free] = ((short)kv.Value.type, (short)kv.Value.stack, (byte)0);
             SendSlot((byte)free, (short)kv.Value.type, (short)kv.Value.stack);
             _ground.Remove(kv.Key);
             Log($"picked up #{kv.Key} id{kv.Value.type} x{kv.Value.stack} into slot {free}");
+            break;   // one claim per tick: a burst of them looks like packet flooding and gets us kicked
         }
     }
 
