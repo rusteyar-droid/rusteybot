@@ -251,8 +251,8 @@ internal sealed class Bot
             await Task.Delay(8000, ct);
             return;
         }
-        Say(_autonomy ? "hey! I am Kareem. gonna chop some wood, tell me if you need me."
-                      : "hey! I am Kareem. standing here waiting for orders.");
+        Say(_autonomy ? $"hey! I am {_name}. gonna chop some wood, tell me if you need me."
+                      : $"hey! I am {_name}. standing here waiting for orders.");
 
         if (Environment.GetEnvironmentVariable("BOT_STAND_PICK") == "1")
         {
@@ -877,7 +877,7 @@ internal sealed class Bot
                         {
                             Log($"CHAT IN[{author}]: {text}");
                             bool fromServer = author == 255;
-                            bool isEcho = text.StartsWith("hey! I am Kareem") || text.StartsWith("ok, going")
+                            bool isEcho = text.StartsWith("hey! I am " + _name) || text.StartsWith("ok, going")
                                        || text.StartsWith("busy") || text.StartsWith("digging")
                                        || text.StartsWith("chopping") || text.StartsWith("standing")
                                        || text.StartsWith("hi ") || text.StartsWith("ok.");
@@ -1741,7 +1741,7 @@ internal sealed class Bot
     {
         string t = text.ToLowerInvariant();
         if (t.Contains("ازيك") || t.Contains("إزيك") || t.Contains("عامل ايه") || t.Contains("هاي") || t.Contains("hi") || t.Contains("hello"))
-            return "hey! I am Kareem. " + _busy;
+            return "hey! I am " + _name + ". " + _busy;
         if (t.Contains("بتعمل") || t.Contains("what"))
             return "I am " + _busy + ".";
         if (t.Contains("تعالى") || t.Contains("يلا") || t.Contains("come"))
