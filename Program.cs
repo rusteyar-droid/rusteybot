@@ -34,19 +34,54 @@ internal static class Program
                         try
                         {
                             using var st = c.GetStream();
-                            var buf = new byte[1024];
+                            var buf = new byte[4096];
                             int n = await st.ReadAsync(buf, 0, buf.Length, cts.Token);
                             string req = Encoding.UTF8.GetString(buf, 0, n);
                             string body = "ok";
-                            if (req.StartsWith("GET /join"))
+                            string ctype = "text/plain";
+                            int status = 200;
+                            if (req.StartsWith("POST /cmd") || req.StartsWith("GET /state"))
+                            {
+                                ctype = "application/json";
+                                string token = Environment.GetEnvironmentVariable("CMD_TOKEN") ?? "";
+                                string sent = "";
+                                foreach (var ln in req.Split('\n'))
+                                    if (ln.StartsWith("x-cmd-token:", StringComparison.OrdinalIgnoreCase)) sent = ln.Substring(12).Trim();
+                                bool authed = token.Length >= 20 && sent.Length == token.Length
+                                    && System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(sent), Encoding.UTF8.GetBytes(token));
+                                if (!authed)
+                                {
+                                    status = 401; body = "{\"ok\":false,\"error\":\"unauthorized\"}";
+                                    Console.WriteLine("[http] rejected request without a valid token");
+                                    await Task.Delay(800, cts.Token);
+                                }
+                                else if (req.StartsWith("GET /state"))
+                                    body = Bot.Current?.StateJson() ?? "{\"in_world\":false}";
+                                else
+                                {
+                                    int bi = req.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                    string payload = bi >= 0 ? req.Substring(bi + 4) : "";
+                                    string cmdText = "";
+                                    try { cmdText = System.Text.Json.JsonDocument.Parse(payload).RootElement.GetProperty("text").GetString() ?? ""; } catch { }
+                                    if (cmdText.Length == 0) { status = 400; body = "{\"ok\":false,\"error\":\"send {\\\"text\\\":\\\"...\\\"}\"}"; }
+                                    else
+                                    {
+                                        var r = Bot.Current == null ? (false, "{\"ok\":false,\"error\":\"bot not running\"}") : await Bot.Current.RunHttpCommand(cmdText);
+                                        if (!r.Item1) status = 409;
+                                        body = r.Item2;
+                                    }
+                                }
+                            }
+                            else if (req.StartsWith("GET /join"))
                             {
                                 JoinNow = true;
                                 body = Bot.LastState == "in world" ? "already-in-world" : "join-requested";
                                 Console.WriteLine($"[join] request -> {body} (state {Bot.LastState})");
                             }
-                            var head = Encoding.UTF8.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
+                            var bodyBytes = Encoding.UTF8.GetBytes(body);
+                            var head = Encoding.UTF8.GetBytes($"HTTP/1.1 {status} X\r\nContent-Length: {bodyBytes.Length}\r\nContent-Type: {ctype}\r\nConnection: close\r\n\r\n");
                             await st.WriteAsync(head, 0, head.Length, cts.Token);
-                            await st.WriteAsync(Encoding.UTF8.GetBytes(body), 0, body.Length, cts.Token);
+                            await st.WriteAsync(bodyBytes, 0, bodyBytes.Length, cts.Token);
                             await st.FlushAsync(cts.Token);
                         }
                         catch { }
@@ -179,7 +214,72 @@ internal sealed class Bot
     private readonly SemaphoreSlim _actionLock = new(1, 1);
     private readonly Random _rng = new();
 
-    public Bot(string host, int port, string name) { _host = host; _port = port; _name = name; }
+    public Bot(string host, int port, string name) { _host = host; _port = port; _name = name; Current = this; }
+
+    // ---- authenticated HTTP control (POST /cmd, GET /state) ----
+    internal static Bot? Current;
+    private readonly object _capLock = new();
+    private List<string>? _capture;
+    private string _lastCmdText = "";
+    private DateTime _lastCmdAt = DateTime.MinValue;
+    private string _lastCmdSource = "";
+    private string _lastReply = "";
+    private readonly SemaphoreSlim _httpCmdLock = new(1, 1);
+
+    internal async Task<(bool ok, string json)> RunHttpCommand(string text)
+    {
+        if (LastState != "in world") return (false, "{\"ok\":false,\"error\":\"kareem is not in the world right now\"}");
+        if (string.IsNullOrWhiteSpace(text) || text.Length > 200) return (false, "{\"ok\":false,\"error\":\"bad text\"}");
+        if (!await _httpCmdLock.WaitAsync(0)) return (false, "{\"ok\":false,\"error\":\"another command is running\"}");
+        try
+        {
+            var cap = new List<string>();
+            lock (_capLock) _capture = cap;
+            _lastCmdText = text; _lastCmdAt = DateTime.UtcNow; _lastCmdSource = "http";
+            Log($"http command accepted: {text}");
+            var task = Task.Run(() => HandleCommand(text, CancellationToken.None));
+            var done = await Task.WhenAny(task, Task.Delay(40000)) == task;
+            string err = "";
+            if (done && task.IsFaulted) err = task.Exception?.GetBaseException().Message ?? "failed";
+            await Task.Delay(300);
+            string reply;
+            lock (_capLock) { reply = string.Join(" | ", cap); _capture = null; }
+            _lastReply = reply;
+            Log($"http command {(done ? "finished" : "still running")}: {text} -> {reply}");
+            return (true, "{\"ok\":true,\"accepted\":true,\"finished\":" + (done ? "true" : "false") + ",\"reply\":" + JsonStr(reply) + (err.Length > 0 ? ",\"error\":" + JsonStr(err) : "") + "}");
+        }
+        finally { _httpCmdLock.Release(); }
+    }
+
+    internal static string JsonStr(string v)
+    {
+        var sb = new StringBuilder("\"");
+        foreach (char c in v)
+        {
+            if (c == '"' || c == '\\') sb.Append('\\').Append(c);
+            else if (c < 32) sb.Append(' ');
+            else sb.Append(c);
+        }
+        return sb.Append('"').ToString();
+    }
+
+    internal string StateJson()
+    {
+        byte os = OwnerSlot();
+        string dist = "null";
+        if (os != 255 && _otherPos.TryGetValue(os, out var op))
+            dist = ((int)Math.Round(Math.Sqrt(Math.Pow(op.x - _px, 2) + Math.Pow(op.y - _py, 2)) / 16.0)).ToString();
+        return "{\"in_world\":" + (LastState == "in world" ? "true" : "false")
+            + ",\"tile_x\":" + TileX() + ",\"tile_y\":" + TileY()
+            + ",\"hp\":" + _hp + ",\"max_hp\":" + _maxHp
+            + ",\"owner_visible\":" + (os != 255 ? "true" : "false")
+            + ",\"distance_to_owner_tiles\":" + dist
+            + ",\"autonomy\":" + (_autonomy ? "true" : "false")
+            + ",\"last_command\":" + JsonStr(_lastCmdText)
+            + ",\"last_command_source\":" + JsonStr(_lastCmdSource)
+            + ",\"last_command_seconds_ago\":" + (_lastCmdAt == DateTime.MinValue ? "null" : ((int)(DateTime.UtcNow - _lastCmdAt).TotalSeconds).ToString())
+            + ",\"last_reply\":" + JsonStr(_lastReply) + "}";
+    }
 
     private static string PktName(byte id) => id < 200 ? ((PacketTypes)id).ToString() : "id" + id;
     private static void Log(string s) => Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {s}");
@@ -206,6 +306,7 @@ internal sealed class Bot
     private void Say(string text)
     {
         Log($"CHAT OUT: {text}");
+        lock (_capLock) _capture?.Add(text);
         Send(new LoadNetModule
         {
             LoadedModule = new NetTextModule
@@ -308,6 +409,33 @@ internal sealed class Bot
                 await Task.Delay(400, ct);
             }
             Log("test: dropped 3 coins about 6 tiles to the right");
+        }
+
+        if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("BOT_TEST_CHEST")))
+        {
+            await Task.Delay(9000, ct);
+            SendSlot(5, 71, 5); _inv[5] = (71, 5, 0);
+            SendSlot(6, 188, 3); _inv[6] = (188, 3, 0);
+            Log("test: bag has coins in slot 5 and potions in slot 6");
+            for (int sy = 0; sy < 1200; sy += 150)
+                for (int sx = 0; sx < 4200; sx += 200)
+                {
+                    if (_askedMap.Add((sx, sy))) Send(new TileGetSection { X = (short)sx, Y = (short)sy, Team = 0 });
+                    await Task.Delay(40, ct);
+                    var ch = FindChestsAnywhere();
+                    if (ch.Count > 0) { sy = 99999; break; }
+                }
+            await Task.Delay(3000, ct);
+            var cc = FindChestsAnywhere();
+            Log($"test: chests found in loaded map: {cc.Count}");
+            if (cc.Count > 0)
+            {
+                _px = (cc[0].x - 2) * 16f; _py = (cc[0].y + 1) * 16f;
+                SendUpdate(0f, UpdatePlayerControlFlags.None);
+                await Task.Delay(1500, ct);
+                Log($"test: moved next to chest, now at ({TileX()},{TileY()})");
+                if (Environment.GetEnvironmentVariable("BOT_TEST_CHEST") == "1") await DepositToChest(ct);
+            }
         }
 
         if (Environment.GetEnvironmentVariable("BOT_TEST_WEAPON") == "1")
@@ -546,6 +674,7 @@ internal sealed class Bot
     {
         var t = Norm(text);
         Log($"command: {t}");
+        if (_lastCmdSource != "http" || _capture == null) { _lastCmdText = text; _lastCmdAt = DateTime.UtcNow; _lastCmdSource = "chat"; }
         if (t.Contains("hp") || t.Contains("health") || t.Contains("mana") || t.Contains("صحت") || t.Contains("حيات") || t.Contains("مانا") || t.Contains("دمي"))
         {
             Say($"hp {_hp}/{_maxHp} mana {_mp}/{_maxMp}");
@@ -624,6 +753,11 @@ internal sealed class Bot
             }
             Say("I couldn't reach you, I'm stuck.");
             Log($"come gave up at ({TileX()},{TileY()})");
+            return;
+        }
+        if (t.Contains("صندوق") || t.Contains("خزن") || t.Contains("chest") || t.Contains("deposit") || t.Contains("store"))
+        {
+            await DepositToChest(ct);
             return;
         }
         if (t.Contains("هات") || t.Contains("سلم") || t.Contains("give") || t.Contains("hand it") || t.Contains("hand over"))
@@ -1041,6 +1175,30 @@ internal sealed class Bot
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
+            case 32: // ChestItem from the server: chestId int16, slot byte, stack int16, prefix byte, netId int16
+            {
+                if (payloadLen >= 8)
+                {
+                    short cid = BitConverter.ToInt16(frame, 1);
+                    byte cslot = frame[3];
+                    short cst = BitConverter.ToInt16(frame, 4);
+                    short cnet = BitConverter.ToInt16(frame, 7);
+                    lock (_chestRx) _chestRx[(cid, cslot)] = (cnet, cst);
+                }
+                break;
+            }
+            case 33: // SyncPlayerChest: chest int16, x int16, y int16, nameLen byte
+            {
+                if (payloadLen >= 7)
+                {
+                    short cid = BitConverter.ToInt16(frame, 1);
+                    short cx = BitConverter.ToInt16(frame, 3);
+                    short cy = BitConverter.ToInt16(frame, 5);
+                    _chestOpenId = cid;
+                    Log($"chest sync: id {cid} at ({cx},{cy})");
+                }
+                break;
+            }
             case 5: // PlayerInventorySlot: player byte, slot int16, item int16, prefix byte, stack int16
             {
                 if (_debugP13) Log($"p5 hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 12))}");
@@ -1214,6 +1372,157 @@ internal sealed class Bot
             ItemNetId = (short)(_netItemId++),
         });
         Log($"dropped item {itemType} x{stack}");
+    }
+
+    // ---- chest deposit (vanilla client protocol: 31 open, 32 move item, 33 close) ----
+    private readonly Dictionary<(short id, int slot), (short type, short stack)> _chestRx = new();
+    private int _chestOpenId = -1;
+
+    private List<(int x, int y)> FindChests(int maxDist)
+    {
+        var found = new List<(int x, int y)>();
+        int cx = TileX(), cy = TileY();
+        var taken = new HashSet<long>();
+        foreach (var kv in _tiles.ToList())
+        {
+            if (kv.Value != 21 && kv.Value != 467) continue;
+            int x = (int)(kv.Key >> 32), y = (int)(kv.Key & 0xFFFFFFFF);
+            if (Math.Abs(x - cx) > maxDist || Math.Abs(y - cy) > maxDist) continue;
+            if (taken.Contains(kv.Key)) continue;
+            if (TileAt(x + 1, y) == kv.Value && TileAt(x, y + 1) == kv.Value && TileAt(x + 1, y + 1) == kv.Value
+                && !taken.Contains(Key(x + 1, y)) && !taken.Contains(Key(x, y + 1)))
+            {
+                // keep only the top-left of each 2x2 block (the tile above and to the left is not part of this chest)
+                taken.Add(Key(x, y)); taken.Add(Key(x + 1, y)); taken.Add(Key(x, y + 1)); taken.Add(Key(x + 1, y + 1));
+                found.Add((x, y));
+            }
+        }
+        return found.OrderBy(c => Math.Abs(c.x - cx) + Math.Abs(c.y - cy)).ToList();
+    }
+
+    private List<(int x, int y)> FindChestsAnywhere()
+    {
+        var res = new List<(int x, int y)>();
+        foreach (var kv in _tiles.ToList())
+        {
+            if (kv.Value != 21) continue;
+            int x = (int)(kv.Key >> 32), y = (int)(kv.Key & 0xFFFFFFFF);
+            if (TileAt(x + 1, y) == 21 && TileAt(x, y + 1) == 21 && TileAt(x + 1, y + 1) == 21 && TileAt(x - 1, y) != 21 && TileAt(x, y - 1) != 21) res.Add((x, y));
+        }
+        return res;
+    }
+
+    private void SendChestOpen(int x, int y)
+    {
+        lock (_chestRx) _chestRx.Clear();
+        _chestOpenId = -1;
+        var b = new byte[5];
+        b[0] = 31;
+        BitConverter.GetBytes((short)x).CopyTo(b, 1);
+        BitConverter.GetBytes((short)y).CopyTo(b, 3);
+        SendRaw(b);
+    }
+
+    private void SendChestClose()
+    {
+        var b = new byte[8];
+        b[0] = 33;
+        BitConverter.GetBytes((short)-1).CopyTo(b, 1);
+        SendRaw(b);
+        _chestOpenId = -1;
+    }
+
+    private void SendChestItem(int chestId, int slot, short type, short stack, byte prefix)
+    {
+        var b = new byte[9];
+        b[0] = 32;
+        BitConverter.GetBytes((short)chestId).CopyTo(b, 1);
+        b[3] = (byte)slot;
+        BitConverter.GetBytes(stack).CopyTo(b, 4);
+        b[6] = prefix;
+        BitConverter.GetBytes(type).CopyTo(b, 7);
+        SendRaw(b);
+    }
+
+    private async Task<bool> OpenChestWait(int x, int y, CancellationToken ct)
+    {
+        // the server answers with 32 for every slot and then 33; try the top-left tile first
+        foreach (var (ox, oy) in new[] { (0, 0), (-1, 0), (0, -1), (-1, -1) })
+        {
+            SendChestOpen(x + ox, y + oy);
+            for (int i = 0; i < 12 && _chestOpenId < 0; i++) { try { await Task.Delay(150, ct); } catch { return false; } }
+            if (_chestOpenId >= 0) return true;
+        }
+        return false;
+    }
+
+    private async Task DepositToChest(CancellationToken ct)
+    {
+        if (!await _actionLock.WaitAsync(8000)) { Say("busy right now, one sec."); return; }
+        try
+        {
+            var chests = FindChests(60);
+            if (chests.Count == 0) { Say("I don't see a chest near me."); Log("deposit: no chest tile in the loaded map"); return; }
+            var (cx, cy) = chests[0];
+            Log($"deposit: nearest chest top-left ({cx},{cy}), I am at ({TileX()},{TileY()})");
+            int blocked = 0;
+            for (int st = 0; st < 200 && !ct.IsCancellationRequested; st++)
+            {
+                int dx = cx - TileX(), dy = cy - TileY();
+                if (Math.Abs(dx) <= 2 && Math.Abs(dy) <= 3) break;
+                EnsureMapAround();
+                if (!await StepForward(dx >= 0 ? +1 : -1, ct))
+                {
+                    if (blocked + 1 >= 2 && TryDigAhead(dx >= 0 ? +1 : -1)) { blocked = 0; continue; }
+                    if (++blocked >= 5) break;
+                    try { await Task.Delay(250, ct); } catch { break; }
+                    continue;
+                }
+                blocked = 0;
+            }
+            if (Math.Abs(cx - TileX()) > 3 || Math.Abs(cy - TileY()) > 4)
+            {
+                Say("I can't get next to the chest.");
+                Log($"deposit: could not reach chest ({cx},{cy}) from ({TileX()},{TileY()})");
+                return;
+            }
+            if (!await OpenChestWait(cx, cy, ct))
+            {
+                Say("the chest won't open for me.");
+                Log("deposit: server did not open the chest");
+                return;
+            }
+            int cid = _chestOpenId;
+            await Task.Delay(500, ct);
+            var used = new HashSet<int>();
+            lock (_chestRx) foreach (var kv in _chestRx) if (kv.Key.id == cid && kv.Value.type != 0) used.Add(kv.Key.slot);
+            Log($"deposit: chest {cid} open, {used.Count} slots already used");
+            int put = 0, next = 0;
+            foreach (var kv in _inv.Where(k => k.Key != 0 && k.Value.item != 0 && k.Value.stack > 0).OrderBy(k => k.Key).ToList())
+            {
+                while (next < 40 && used.Contains(next)) next++;
+                if (next >= 40) { Log("deposit: chest is full"); break; }
+                SendChestItem(cid, next, kv.Value.item, kv.Value.stack, kv.Value.prefix);
+                SendSlot((byte)kv.Key, 0, 0);
+                _inv.Remove(kv.Key);
+                Log($"deposit: put id{kv.Value.item} x{kv.Value.stack} into chest {cid} slot {next}");
+                used.Add(next); put++;
+                await Task.Delay(200, ct);
+            }
+            SendChestClose();
+            await Task.Delay(400, ct);
+            // verify on the server's side: reopen and read what it holds
+            int verified = 0;
+            if (put > 0 && await OpenChestWait(cx, cy, ct))
+            {
+                await Task.Delay(600, ct);
+                lock (_chestRx) foreach (var kv in _chestRx) if (kv.Key.id == cid && kv.Value.type != 0) { verified++; Log($"deposit verify: chest {cid} slot {kv.Key.slot} = id{kv.Value.type} x{kv.Value.stack}"); }
+                SendChestClose();
+            }
+            Say(put == 0 ? "I have nothing to put in the chest." : $"put {put} stack(s) in the chest.");
+            Log($"deposit: done, put={put}, chest now shows {verified} used slots");
+        }
+        finally { _actionLock.Release(); }
     }
 
     private async Task GiveToOwner(CancellationToken ct)
