@@ -91,6 +91,11 @@ internal sealed class Bot
     private int _unreachable;
     private DateTime _lastChatReply = DateTime.MinValue;
     private string _busy = "بلف أشوف الدنيا.";
+    private readonly Dictionary<int, (float x, float y, long seen, int target, float speed)> _npcs = new();
+    private int _fightingSlot = -1;
+    private DateTime _lastFight = DateTime.MinValue;
+    private int _kills;
+    private static readonly bool _debugNpc = Environment.GetEnvironmentVariable("BOT_DEBUG_NPC") == "1";
     private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
     private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
@@ -199,6 +204,10 @@ internal sealed class Bot
                         await Task.Delay(700, ct);
                     }
 
+                    if ((DateTime.UtcNow - _lastFight).TotalSeconds > 3 && await FightNearest(ct))
+                    {
+                        continue;
+                    }
                     var tree = FindTree(px, py, 70);
                     var ore = tree == null ? FindOre(px, py, 30) : null;
                     if (tree != null)
@@ -512,6 +521,44 @@ internal sealed class Bot
                 break;
             }
 
+            case 23: // npc update, 1.4.6.2 layout: id, slot(2), x(4), y(4), vx(4), vy(4), target(2), ...
+                try
+                {
+                    if (payloadLen >= 21)
+                    {
+                        int slot = BitConverter.ToInt16(frame, 1);
+                        float nx = BitConverter.ToSingle(frame, 3);
+                        float ny = BitConverter.ToSingle(frame, 7);
+                        int target = BitConverter.ToUInt16(frame, 19);
+                        if (slot >= 0 && slot <= 200 && nx >= 0 && ny >= 0 && nx <= _maxTilesX * 16f && ny <= _maxTilesY * 16f)
+                        {
+                            float spd = 0f;
+                            if (_npcs.TryGetValue(slot, out var old2))
+                            {
+                                long dt = Math.Max(1, Environment.TickCount64 - old2.seen);
+                                spd = (float)(Math.Sqrt((nx - old2.x) * (nx - old2.x) + (ny - old2.y) * (ny - old2.y)) / dt * 1000.0);
+                            }
+                            _npcs[slot] = (nx, ny, Environment.TickCount64, target, spd);
+                            if (_debugNpc) Log($"npc {slot} at ({nx / 16f:F0},{ny / 16f:F0}) target {target}");
+                        }
+                    }
+                }
+                catch (Exception ex) { if (_debugNpc) Log($"npc parse error: {ex.Message}"); }
+                break;
+
+            case 28: // a strike landed on an npc (broadcast): id, slot(2), dir(1), damage(2), knockback(4), crit(1)
+                try
+                {
+                    if (payloadLen >= 6)
+                    {
+                        int slot = BitConverter.ToInt16(frame, 1);
+                        int dmg = BitConverter.ToInt16(frame, 4);
+                        if (_fightingSlot == slot) Log($"hit npc {slot} for {dmg} damage");
+                    }
+                }
+                catch { }
+                break;
+
             case 17: // tile change broadcast: keep the map fresh
                 try
                 {
@@ -762,6 +809,72 @@ internal sealed class Bot
         }
         SendUpdate(0f, UpdatePlayerControlFlags.None);
         Log($"explore: walked to ({TileX()},{TileY()}), no tree yet");
+        return true;
+    }
+
+    // Only fight back at something that is hunting us (target == our slot). Friendly npcs never target players.
+    private (int slot, float x, float y)? FindEnemy(int px, int py, int radius)
+    {
+        (int slot, float x, float y)? best = null;
+        double bestD = double.MaxValue;
+        float cx = px * 16f + 8f, cy = py * 16f + 8f;
+        long now = Environment.TickCount64;
+        foreach (var kv in _npcs)
+        {
+            var (nx, ny, seen, target, speed) = kv.Value;
+            if (now - seen > 1500) continue;
+            double d = Math.Sqrt((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy));
+            bool hunting = target == _slot;
+            bool closeAndMoving = d < 5 * 16.0 && speed > 25f;
+            if (!hunting && !closeAndMoving) continue;
+            if (d > radius * 16.0) continue;
+            if (d < bestD) { bestD = d; best = (kv.Key, nx, ny); }
+        }
+        return best;
+    }
+
+    private async Task<bool> FightNearest(CancellationToken ct)
+    {
+        int px = TileX(), py = TileY();
+        var enemy = FindEnemy(px, py, 20);
+        if (enemy == null) return false;
+        _busy = "بضرب الوحش اللي بيهاجمني.";
+        Log($"goal: fight npc {enemy.Value.slot} at ({enemy.Value.x / 16f:F0},{enemy.Value.y / 16f:F0})");
+        _fightingSlot = enemy.Value.slot;
+        var sw = Stopwatch.StartNew();
+        int swings = 0;
+        try
+        {
+            while (sw.Elapsed.TotalSeconds < 10 && !ct.IsCancellationRequested)
+            {
+                if (!_npcs.TryGetValue(enemy.Value.slot, out var cur) || Environment.TickCount64 - cur.seen > 2000)
+                {
+                    Log($"npc {enemy.Value.slot} is gone after {sw.Elapsed.TotalSeconds:F1}s");
+                    return true;
+                }
+                float dx = cur.x - _px;
+                int dir = dx >= 0 ? +1 : -1;
+                var face = dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft;
+                if (Math.Abs(dx) > 34f)
+                {
+                    _px += (48f / 60f) * dir;
+                    SendUpdate(48f * dir, face);
+                }
+                else
+                {
+                    SendUpdate(0f, face | UpdatePlayerControlFlags.ControlUseItem);
+                    swings++;
+                }
+                await Task.Delay(90, ct);
+            }
+        }
+        finally
+        {
+            _fightingSlot = -1;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            _lastFight = DateTime.UtcNow;
+        }
+        Log($"fight loop ended on npc {enemy.Value.slot} after {sw.Elapsed.TotalSeconds:F1}s, {swings} swings");
         return true;
     }
 
