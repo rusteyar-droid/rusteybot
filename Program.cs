@@ -90,7 +90,7 @@ internal sealed class Bot
     private int _dryExplore;
     private int _unreachable;
     private DateTime _lastChatReply = DateTime.MinValue;
-    private string _busy = "بلف أشوف الدنيا.";
+    private string _busy = "walking around looking for trees";
     private readonly Dictionary<int, (float x, float y, long seen, int target, float speed)> _npcs = new();
     private int _fightingSlot = -1;
     private DateTime _lastFight = DateTime.MinValue;
@@ -99,6 +99,10 @@ internal sealed class Bot
     private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
     private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
+    private readonly HashSet<string> _greeted = new();
+    private readonly Dictionary<byte, (float x, float y)> _otherPos = new();
+    private static readonly bool _debugP13 = Environment.GetEnvironmentVariable("BOT_DEBUG_P13") == "1";
+    private volatile bool _autonomy = Environment.GetEnvironmentVariable("BOT_AUTONOMY") == "1";
     private readonly List<string> _owners = (Environment.GetEnvironmentVariable("BOT_OWNER") ?? "")
         .Split(',', StringSplitOptions.RemoveEmptyEntries).Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
     private short _spawnX, _spawnY;
@@ -181,7 +185,8 @@ internal sealed class Bot
             await Task.Delay(8000, ct);
             return;
         }
-        Say("أهلاً! أنا Kareem. رايح أجمع خشب وأحفر شوية، لو محتاجني قوللي.");
+        Say(_autonomy ? "hey! I am Kareem. gonna chop some wood, tell me if you need me."
+                      : "hey! I am Kareem. standing here waiting for orders.");
 
         // Planner: pick its own goal from the decoded map instead of following orders.
         // Goals: chop wood, explore the surface for more trees, mine ore it can see,
@@ -194,6 +199,13 @@ internal sealed class Bot
                 if (!await _actionLock.WaitAsync(0)) { try { await Task.Delay(700, ct); } catch { return; } continue; }
                 try
                 {
+                    if (!_autonomy)
+                    {
+                        _busy = "standing still, waiting for orders";
+                        SendUpdate(0f, UpdatePlayerControlFlags.None);
+                        try { await Task.Delay(800, ct); } catch { return; }
+                        continue;
+                    }
                     if ((DateTime.UtcNow - _skipReset).TotalSeconds > 90) { _skip.Clear(); _skipReset = DateTime.UtcNow; }
                     SettleOnGround();
                     int px = TileX(), py = TileY();
@@ -212,7 +224,7 @@ internal sealed class Bot
                     var ore = tree == null ? FindOre(px, py, 30) : null;
                     if (tree != null)
                     {
-                        _busy = "باجمع خشب دلوقتي.";
+                        _busy = "chopping wood right now";
                         Log($"goal: wood - tree at ({tree.Value.x},{tree.Value.y}) from ({px},{py})");
                         await ChopTree(tree.Value.x, tree.Value.y, ct);
                     }
@@ -224,27 +236,29 @@ internal sealed class Bot
                     }
                     else if (depth > 12)
                     {
-                        _busy = "راجع أطلع للسطح، كنت بحفر تحت.";
+                        _busy = "heading back up to the surface";
                         Log($"goal: back to the surface, depth {depth} at ({px},{py})");
                         await ClimbToSurface(ct);
                     }
                     else if (ore != null)
                     {
-                        _busy = "رايح على خام شفته في الخريطة.";
-                        Log($"goal: ore tile {TileAt(ore.Value.x, ore.Value.y)} at ({ore.Value.x},{ore.Value.y})");
-                        await MineTo(ore.Value.x, ore.Value.y, ct);
-                    }
-                    else if ((_woodChopped >= 3 || _dryExplore >= 1) && _digBudget > 0)
-                    {
-                        _digBudget--;
-                        _dryExplore = 0;
-                        _busy = "بحفر بئر تحت، بفتش على خام.";
-                        Log($"goal: dig a shaft for ore, depth {depth} at ({px},{py})");
-                        await DigShaft(ct);
+                        _busy = "going for some ore I spotted";
+                        int ox = ore.Value.x, oy = ore.Value.y;
+                        Log($"goal: ore tile {TileAt(ox, oy)} at ({ox},{oy})");
+                        if (oy > py + 4 && Math.Abs(ox - px) <= 2)
+                        {
+                            _busy = "digging a narrow shaft down to ore";
+                            Log($"goal: narrow shaft straight down to ore at ({ox},{oy}) from ({px},{py})");
+                            await DigShaft(ct);
+                        }
+                        else
+                        {
+                            await MineTo(ox, oy, ct);
+                        }
                     }
                     else
                     {
-                        _busy = "بلف على السطح أدور على شجر.";
+                        _busy = "walking around looking for trees";
                         Log($"goal: explore the surface, dir {exploreDir} from ({px},{py})");
                         if (!await ExploreSurface(exploreDir, 80, ct)) exploreDir = -exploreDir;
                         _dryExplore++;
@@ -275,24 +289,37 @@ internal sealed class Bot
     {
         var t = text.Trim();
         Log($"command: {t}");
+        if (t.Contains("العب لوحدك") || t.Contains("العب") || t.Contains("play") || t.Contains("autonomy"))
+        {
+            _autonomy = true;
+            Say("ok, playing on my own now.");
+            return;
+        }
+        if (t.Contains("استنى") || t.Contains("اقف") || t.Contains("قف") || t.Contains("stop") || t.Contains("wait") || t.Contains("stay"))
+        {
+            _autonomy = false;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            Say("ok, standing still.");
+            return;
+        }
         if (t.Contains("امشي") || t.Contains("مشي") || t.Contains("روح يمين") || t.Contains("walk"))
             await Walk(3.0, +1, ct);
         else if (t.Contains("احفر") || t.Contains("حفر") || t.Contains("mine"))
             await Mine(ct);
         else if (t.Contains("اقف") || t.Contains("قف") || t.Contains("stop"))
-            Say("واقف.");
+            Say("ok, standing still.");
         else if (t.Contains("بيكاكس") || t.Contains("pickaxe"))
-            Say("البيكاكس محتاج: 3 Iron/Lead Bars + 3 Wood (Anvil). والـMolten Pickaxe محتاج Hellstone Bars + Obsidian.");
+            Say("pickaxe: 3 iron or lead bars + 3 wood at an anvil. molten needs hellstone bars + obsidian.");
         else
             Log("unrecognized, ignoring");
     }
 
     private async Task Walk(double seconds, int dir, CancellationToken ct)
     {
-        if (!await _actionLock.WaitAsync(0)) { Say("مشغول حالاً."); return; }
+        if (!await _actionLock.WaitAsync(0)) { Say("busy right now, one sec."); return; }
         try
         {
-            Say(dir > 0 ? "ماشي يمين." : "ماشي شمال.");
+            Say(dir > 0 ? "ok, going right." : "ok, going left.");
             var sw = Stopwatch.StartNew();
             float speed = 0f;
             while (sw.Elapsed.TotalSeconds < seconds && !ct.IsCancellationRequested)
@@ -320,12 +347,12 @@ internal sealed class Bot
 
     private async Task Mine(CancellationToken ct)
     {
-        if (!await _actionLock.WaitAsync(0)) { Say("مشغول حالاً."); return; }
+        if (!await _actionLock.WaitAsync(0)) { Say("busy right now, one sec."); return; }
         try
         {
             int tx = (int)Math.Floor(_px / 16f);
             int ty = (int)Math.Floor(_py / 16f) + 3;
-            Say("بحفر تحت.");
+            Say("digging down.");
             for (int i = 0; i < 4; i++)
             {
                 Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)ty, Value = 0, Style = 0 });
@@ -440,6 +467,18 @@ internal sealed class Bot
                     {
                         _names[pid] = name;
                         Log($"player {pid} = {name}");
+                        if (_spawned && pid != _slot && _greeted.Add(name))
+                        {
+                            bool own = _owners.Count > 0 &&
+                                _owners.Any(o => string.Equals(o, name, StringComparison.OrdinalIgnoreCase));
+                            string who = name;
+                            Log($"GREET {who} (owner={own})");
+                            _ = Task.Run(async () =>
+                            {
+                                await Task.Delay(1500);
+                                Say(own ? $"hi {who}! finally you are here." : $"hi {who}!");
+                            });
+                        }
                     }
                 }
                 catch (Exception ex)
@@ -485,9 +524,10 @@ internal sealed class Bot
                         {
                             Log($"CHAT IN[{author}]: {text}");
                             bool fromServer = author == 255;
-                            bool isEcho = text.StartsWith("فهمت") || text.StartsWith("مشغول")
-                                       || text.StartsWith("أهلاً! أنا Kareem") || text.StartsWith("ماشي يمين")
-                                       || text.StartsWith("بحفر") || text.StartsWith("واقف");
+                            bool isEcho = text.StartsWith("hey! I am Kareem") || text.StartsWith("ok, going")
+                                       || text.StartsWith("busy") || text.StartsWith("digging")
+                                       || text.StartsWith("chopping") || text.StartsWith("standing")
+                                       || text.StartsWith("hi ") || text.StartsWith("ok.");
                             string sender = _names.TryGetValue(author, out var nm) ? nm : $"?{author}";
                             bool isOwner = _owners.Count > 0 &&
                                 _owners.Any(o => string.Equals(o, sender, StringComparison.OrdinalIgnoreCase));
@@ -576,6 +616,11 @@ internal sealed class Bot
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
+            case 13: // player update broadcast (other players' positions)
+            {
+                if (_debugP13) Log($"p13 slot={(frame.Length > 2 ? frame[1] : -1)} hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 40))}");
+                break;
+            }
             case 12:
             case 49:
                 if (!_spawned) SendSpawn();
@@ -686,6 +731,18 @@ internal sealed class Bot
         var flags = dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft;
         if (jump) flags |= UpdatePlayerControlFlags.ControlJump;
         SendUpdate(speed * dir, flags);
+    }
+
+    private bool PlayerNear(int tx, int ty, int radius)
+    {
+        foreach (var kv in _otherPos)
+        {
+            if (kv.Key == _slot) continue;
+            int ox = (int)Math.Floor(kv.Value.x / 16f);
+            int oy = (int)Math.Floor(kv.Value.y / 16f);
+            if (Math.Abs(ox - tx) <= radius && Math.Abs(oy - ty) <= radius) return true;
+        }
+        return false;
     }
 
     private async Task KillTileAt(int x, int y, CancellationToken ct)
@@ -838,7 +895,7 @@ internal sealed class Bot
         int px = TileX(), py = TileY();
         var enemy = FindEnemy(px, py, 20);
         if (enemy == null) return false;
-        _busy = "بضرب الوحش اللي بيهاجمني.";
+        _busy = "fighting a monster that attacked me";
         Log($"goal: fight npc {enemy.Value.slot} at ({enemy.Value.x / 16f:F0},{enemy.Value.y / 16f:F0})");
         _fightingSlot = enemy.Value.slot;
         var sw = Stopwatch.StartNew();
@@ -962,14 +1019,15 @@ internal sealed class Bot
     private async Task DigShaft(CancellationToken ct)
     {
         int cx = TileX();
+        int startY = TileY();
+        Log($"shaft: single column x={cx} from y={startY}, width 1");
         for (int row = 0; row < 8 && !ct.IsCancellationRequested; row++)
         {
             int cy = TileY();
-            for (int dx = -1; dx <= 1; dx++)
-            {
-                await KillTileAt(cx + dx, cy + 2, ct);
-                await KillTileAt(cx + dx, cy + 3, ct);
-            }
+            if (PlayerNear(cx, cy + 2, 6)) { Log($"shaft: stopped, a player is near ({cx},{cy})"); break; }
+            await KillTileAt(cx, cy + 2, ct);
+            await KillTileAt(cx, cy + 3, ct);
+            Log($"shaft: cleared column x={cx} rows {cy + 2}-{cy + 3}");
             _py += 32f;
             SendUpdate(0f, UpdatePlayerControlFlags.None);
             await Task.Delay(200, ct);
@@ -988,14 +1046,14 @@ internal sealed class Bot
     {
         string t = text.ToLowerInvariant();
         if (t.Contains("ازيك") || t.Contains("إزيك") || t.Contains("عامل ايه") || t.Contains("هاي") || t.Contains("hi") || t.Contains("hello"))
-            return "أهلاً! أنا Kareem. " + _busy;
+            return "hey! I am Kareem. " + _busy;
         if (t.Contains("بتعمل") || t.Contains("what"))
-            return _busy;
+            return "I am " + _busy + ".";
         if (t.Contains("تعالى") || t.Contains("يلا") || t.Contains("come"))
-            return "ماشي، جاي عليك. " + _busy;
+            return "ok, coming to you. " + _busy;
         if (t.Contains("ساعد") || t.Contains("مساعدة") || t.Contains("help"))
-            return "أيوه، قوللي عايز إيه وأنا أعمله.";
-        return "تمام. " + _busy;
+            return "sure, tell me what you need and I will do it.";
+        return "ok. " + _busy;
     }
 
     private void SendPlayerInfo()
