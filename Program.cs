@@ -72,6 +72,11 @@ internal static class Program
             while (!cts.IsCancellationRequested)
             {
                 try { await Task.Delay(TimeSpan.FromMinutes(mins), cts.Token); } catch { return; }
+                if ((DateTime.UtcNow - Bot.LastOtherPlayer).TotalMinutes > 60)
+                {
+                    Console.WriteLine("[keepalive] no player for over an hour, pulse is off");
+                    continue;
+                }
                 try
                 {
                     var resp = await http.GetAsync(url);
@@ -125,6 +130,8 @@ internal sealed class Bot
     private readonly string _name;
 
     public static string LastDisconnect = "";
+    // last time a player other than us was seen in the world (drives the keepalive pulse)
+    public static DateTime LastOtherPlayer = DateTime.MinValue;
     private TcpClient? _tcp;
     private NetworkStream? _stream;
     private byte _slot;
@@ -791,6 +798,7 @@ internal sealed class Bot
                     if (!string.IsNullOrWhiteSpace(name))
                     {
                         _names[pid] = name;
+                        if (pid != _slot) LastOtherPlayer = DateTime.UtcNow;
                         Log($"player {pid} = {name}");
                         if (_spawned && pid != _slot && _greeted.Add(name))
                         {
@@ -980,7 +988,7 @@ internal sealed class Bot
                         bool sane = !float.IsNaN(ox13) && !float.IsNaN(oy13)
                                     && ox13 >= 0 && ox13 <= _maxTilesX * 16f
                                     && oy13 >= 0 && oy13 <= _maxTilesY * 16f;
-                        if (sane && pid13 != _slot) _otherPos[pid13] = (ox13, oy13);
+                        if (sane && pid13 != _slot) { _otherPos[pid13] = (ox13, oy13); LastOtherPlayer = DateTime.UtcNow; }
                     }
                 }
                 catch (Exception ex) { Log($"p13 error: {ex.Message}"); }
