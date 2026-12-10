@@ -286,10 +286,27 @@ internal sealed class Bot
             SendSlot(1, 71, 5);
             await Task.Delay(1200, ct);
             Log("test: dropping a coin stack to check the ItemDrop packet");
+            _px += 96f;   // drop it a few tiles away so the other client has to walk to it
             DropItem(71, 5, 0);
             await Task.Delay(3000, ct);
             Log("test: drop check finished");
             return;
+        }
+
+        if (Environment.GetEnvironmentVariable("BOT_TEST_LOOT") == "1")
+        {
+            await Task.Delay(9000, ct);
+            for (int i = 0; i < 3; i++)
+            {
+                Send(new ItemDrop
+                {
+                    ItemIndex = 71, PositionX = _px + 96f, PositionY = _py - 8f,
+                    VelocityX = 0f, VelocityY = 0f, Stack = 1, Prefix = 0,
+                    Flags = (WorldItemSyncFlags)0, ItemNetId = (short)(_netItemId++),
+                });
+                await Task.Delay(400, ct);
+            }
+            Log("test: dropped 3 coins about 6 tiles to the right");
         }
 
         if (Environment.GetEnvironmentVariable("BOT_TEST_WEAPON") == "1")
@@ -408,6 +425,8 @@ internal sealed class Bot
                     }
                     if ((DateTime.UtcNow - _skipReset).TotalSeconds > 90) { _skip.Clear(); _skipReset = DateTime.UtcNow; }
                     SettleOnGround();
+                    // walk-to-loot is built but not verified yet; keep it off until a local run proves it:
+                    if (await GrabNearbyLoot(ct)) continue;
                     int px = TileX(), py = TileY();
                     int depth = py - _spawnY;
                     if (TileAt(px, py + 1) == -2 && TileAt(px, py + 2) == -2)
@@ -735,6 +754,7 @@ internal sealed class Bot
     private static readonly short[] WeaponTiers = { 24, 3507, 6, 881, 3508, 4, 3496, 3514, 3490, 3520, 3484, 653, 921, 656, 659, 1166, 989, 723, 483, 1185, 484, 482 };
     private int _selectedItem = 0;
     private DateTime _potCdUntil = DateTime.MinValue;
+    private DateTime _lastLootTry = DateTime.MinValue;
     // potion id -> how much it restores
     private static readonly Dictionary<short, int> HealingPots = new() { { 28, 50 }, { 188, 100 }, { 499, 150 }, { 3544, 200 } };
     private static readonly Dictionary<short, int> ManaPots = new() { { 189, 50 }, { 110, 100 }, { 500, 200 }, { 3546, 300 } };
@@ -1229,6 +1249,45 @@ internal sealed class Bot
         if (left <= 0) _inv.Remove(slot); else _inv[slot] = (cur.item, left, cur.prefix);
         SendSlot((byte)slot, left <= 0 ? (short)0 : cur.item, left <= 0 ? (short)0 : left, cur.prefix);
         Log($"drank potion id{item} slot{slot} -> hp {_hp}/{_maxHp} mana {_mp}/{_maxMp}");
+    }
+
+    // Loot dropped a few tiles away just sits there: Terraria's grab range is about 2 tiles,
+    // so walk over to it and pick it up like a player would.
+    private async Task<bool> GrabNearbyLoot(CancellationToken ct)
+    {
+        if (_ground.Count == 0) return false;
+        if ((DateTime.UtcNow - _lastLootTry).TotalSeconds < 2.5) return false;
+        int px = TileX(), py = TileY();
+        int bestId = -1, bestDx = 0, bestDist = int.MaxValue;
+        foreach (var g in _ground)
+        {
+            if (g.Value.type <= 0 || g.Value.stack <= 0) continue;
+            if (_skip.Contains(g.Key)) continue;
+            int tx = (int)Math.Floor(g.Value.x / 16f), ty = (int)Math.Floor(g.Value.y / 16f);
+            if (Math.Abs(tx - px) > 14 || Math.Abs(ty - py) > 2) continue;
+            int d = Math.Abs(tx - px) + Math.Abs(ty - py);
+            if (d < bestDist) { bestDist = d; bestId = g.Key; bestDx = tx - px; }
+        }
+        if (bestId < 0) return false;
+        _lastLootTry = DateTime.UtcNow;
+        if (bestDist <= 2)
+        {
+            TryPickup();
+            if (!_ground.ContainsKey(bestId)) { Log($"picked up loot #{bestId} right next to me"); return true; }
+            return false;   // not takeable right now: let the normal plan carry on
+        }
+        int dir = bestDx >= 0 ? +1 : -1;
+        int steps = Math.Min(Math.Abs(bestDx), 12);
+        for (int i = 0; i < steps && !ct.IsCancellationRequested; i++)
+        {
+            if (!await StepForward(dir, ct)) { _skip.Add(bestId); _skipReset = DateTime.UtcNow; return false; }
+            TryPickup();
+            if (!_ground.ContainsKey(bestId)) { Log($"walked over to loot #{bestId} and picked it up"); return true; }
+        }
+        TryPickup();
+        bool got = !_ground.ContainsKey(bestId);
+        if (!got) { _skip.Add(bestId); _skipReset = DateTime.UtcNow; }
+        return got;
     }
 
     private async Task<int> RefillDug(CancellationToken ct)
