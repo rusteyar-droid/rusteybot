@@ -84,6 +84,11 @@ internal sealed class Bot
     private readonly HashSet<long> _skip = new();
     private bool _preferRight = true;
     private DateTime _skipReset = DateTime.UtcNow;
+    private int _woodChopped;
+    private int _oreMined;
+    private int _digBudget = 3;
+    private int _dryExplore;
+    private int _unreachable;
     private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
     private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
@@ -169,9 +174,11 @@ internal sealed class Bot
             await Task.Delay(8000, ct);
             return;
         }
-        Say("أهلاً، أنا Kareem. اكتب: امشي يمين / احفر تحت / اقف");
+        Say("أهلاً! أنا Kareem. رايح أجمع خشب وأحفر شوية، لو محتاجني قوللي.");
 
-        // Planner: use the decoded tile map to pick a real goal (nearest tree), walk to it and chop it.
+        // Planner: pick its own goal from the decoded map instead of following orders.
+        // Goals: chop wood, explore the surface for more trees, mine ore it can see,
+        // dig a shaft when it has wood, and climb back out when it has gone too deep.
         _ = Task.Run(async () =>
         {
             int exploreDir = +1;
@@ -181,135 +188,57 @@ internal sealed class Bot
                 try
                 {
                     if ((DateTime.UtcNow - _skipReset).TotalSeconds > 90) { _skip.Clear(); _skipReset = DateTime.UtcNow; }
-                    int px = (int)Math.Floor(_px / 16f);
-                    int py = (int)Math.Floor(_py / 16f);
-                    var tree = FindTree(px, py, 80);
-                    if (tree == null)
+                    SettleOnGround();
+                    int px = TileX(), py = TileY();
+                    int depth = py - _spawnY;
+                    if (TileAt(px, py + 1) == -2 && TileAt(px, py + 2) == -2)
                     {
-                        Log($"no tree in range, digging down from ({px},{py})");
-                        int cx = px, cy = py;
-                        for (int step = 0; step < 4 && !ct.IsCancellationRequested; step++)
-                        {
-                            for (int dy = 1; dy <= 2; dy++)
-                                for (int dx = -1; dx <= 1; dx++)
-                                {
-                                    int tx2 = cx + dx, ty2 = cy + dy;
-                                    if (!IsSolid(tx2, ty2)) continue;
-                                    Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx2, TileY = (short)ty2, Value = 0, Style = 0 });
-                                    _tiles[Key(tx2, ty2)] = Air;
-                                    await Task.Delay(90, ct);
-                                }
-                            _py += 32f;
-                            cy += 2;
-                            SendUpdate(0f, UpdatePlayerControlFlags.None);
-                            await Task.Delay(220, ct);
-                            if (FindTree(cx, cy, 60) != null) break;
-                            for (int hstep = 0; hstep < 90 && !ct.IsCancellationRequested; hstep++)
-                            {
-                                int ax = cx + exploreDir;
-                                int bodyY = cy - 1;
-                                if (IsSolid(ax, bodyY) || IsSolid(ax, bodyY - 1))
-                                {
-                                    for (int dy2 = 0; dy2 < 2; dy2++)
-                                    {
-                                        int yy = bodyY - dy2;
-                                        if (!IsSolid(ax, yy)) continue;
-                                        Send(new Tile { Action = TileAction.KillTile, TileX = (short)ax, TileY = (short)yy, Value = 0, Style = 0 });
-                                        _tiles[Key(ax, yy)] = Air;
-                                        await Task.Delay(90, ct);
-                                    }
-                                }
-                                _px += (48f / 60f) * exploreDir;
-                                cx = (int)Math.Floor(_px / 16f);
-                                SendUpdate(48f * exploreDir, exploreDir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
-                                await Task.Delay(16, ct);
-                            }
-                            SendUpdate(0f, UpdatePlayerControlFlags.None);
-                        }
-                        exploreDir = -exploreDir;
-                        Log($"dug to ({cx},{cy})");
-                        continue;
+                        Log("map not loaded here yet, waiting");
+                        await Task.Delay(700, ct);
                     }
-                    int tx = tree.Value.x, ty = tree.Value.y;
-                    Log($"goal: tree at ({tx},{ty}); player ({px},{py})");
-                    int guard = 0;
-                    while (guard++ < 500 && !ct.IsCancellationRequested)
+
+                    var tree = FindTree(px, py, 70);
+                    var ore = tree == null ? FindOre(px, py, 30) : null;
+                    if (tree != null)
                     {
-                        int cur = (int)Math.Floor(_px / 16f);
-                        if (Math.Abs(cur - tx) <= 1) break;
-                        int dir = tx > cur ? +1 : -1;
-                        int ahead = cur + dir;
-                        int bodyY = (int)Math.Floor(_py / 16f);
-                        if (IsSolid(ahead, bodyY) || IsSolid(ahead, bodyY - 1))
-                        {
-                            for (int dy = 0; dy < 2; dy++)
-                            {
-                                int yy = bodyY - dy;
-                                if (!IsSolid(ahead, yy)) continue;
-                                Send(new Tile { Action = TileAction.KillTile, TileX = (short)ahead, TileY = (short)yy, Value = 0, Style = 0 });
-                                _tiles[Key(ahead, yy)] = Air;
-                                await Task.Delay(100, ct);
-                            }
-                            Log($"mined through at ({ahead},{bodyY})");
-                        }
-                        if (TileAt(ahead, bodyY + 1) == Air && TileAt(ahead, bodyY) == Air)
-                        {
-                            if (TileAt(ahead + dir, bodyY + 1) == Air && TileAt(ahead + 2 * dir, bodyY + 1) == Air)
-                            {
-                                Log($"gap too wide at ({ahead},{bodyY}), skipping goal ({tx},{ty})");
-                                _skip.Add(Key(tx, ty));
-                                _preferRight = !_preferRight;
-                                break;
-                            }
-                            Log($"jumping gap at ({ahead},{bodyY})");
-                            float startY = _py;
-                            for (int i = 1; i <= 26 && !ct.IsCancellationRequested; i++)
-                            {
-                                _py = startY - (float)(Math.Sin(Math.PI * i / 26.0) * 44.0);
-                                _px += (48f / 60f) * dir;
-                                SendUpdate(48f * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
-                                await Task.Delay(16, ct);
-                            }
-                            _py = startY;
-                            SendUpdate(0f, UpdatePlayerControlFlags.None);
-                            continue;
-                        }
-                        _px += (48f / 60f) * dir;
-                        SendUpdate(48f * dir, dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft);
-                        await Task.Delay(16, ct);
+                        Log($"goal: wood - tree at ({tree.Value.x},{tree.Value.y}) from ({px},{py})");
+                        await ChopTree(tree.Value.x, tree.Value.y, ct);
                     }
-                    SendUpdate(0f, UpdatePlayerControlFlags.None);
-                    int curNow = (int)Math.Floor(_px / 16f);
-                    if (Math.Abs(curNow - tx) > 2)
+                    else if (depth > 4 && _unreachable >= 3)
                     {
-                        Log($"unreachable tree ({tx},{ty}), switching direction");
-                        _skip.Add(Key(tx, ty));
-                        _preferRight = !_preferRight;
-                        continue;
+                        _unreachable = 0;
+                        Log($"trees out of reach from depth {depth}, climbing out");
+                        await ClimbToSurface(ct);
                     }
-                    for (int pass = 0; pass < 5 && !ct.IsCancellationRequested; pass++)
+                    else if (depth > 12)
                     {
-                        bool any = false;
-                        for (int k = 0; k < 10; k++)
-                        {
-                            int tyy = ty - k;
-                            if (TileAt(tx, tyy) != 5) break;
-                            any = true;
-                            Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)tyy, Value = 0, Style = 0 });
-                            _tiles[Key(tx, tyy)] = Air;
-                            await Task.Delay(120, ct);
-                        }
-                        if (!any) break;
-                        await Task.Delay(200, ct);
+                        Log($"goal: back to the surface, depth {depth} at ({px},{py})");
+                        await ClimbToSurface(ct);
                     }
-                    Log($"chopped tree at ({tx},{ty})");
+                    else if (ore != null)
+                    {
+                        Log($"goal: ore tile {TileAt(ore.Value.x, ore.Value.y)} at ({ore.Value.x},{ore.Value.y})");
+                        await MineTo(ore.Value.x, ore.Value.y, ct);
+                    }
+                    else if ((_woodChopped >= 3 || _dryExplore >= 1) && _digBudget > 0)
+                    {
+                        _digBudget--;
+                        _dryExplore = 0;
+                        Log($"goal: dig a shaft for ore, depth {depth} at ({px},{py})");
+                        await DigShaft(ct);
+                    }
+                    else
+                    {
+                        Log($"goal: explore the surface, dir {exploreDir} from ({px},{py})");
+                        if (!await ExploreSurface(exploreDir, 80, ct)) exploreDir = -exploreDir;
+                        _dryExplore++;
+                    }
                 }
                 catch (OperationCanceledException) { return; }
                 finally { _actionLock.Release(); }
-                try { await Task.Delay(300, ct); } catch { return; }
+                try { await Task.Delay(250, ct); } catch { return; }
             }
         }, ct);
-
         // Stay alive and listen for commands (the parent may also type them on stdin).
         var stdinTask = Task.Run(async () =>
         {
@@ -541,7 +470,7 @@ internal sealed class Bot
                             Log($"CHAT IN[{author}]: {text}");
                             bool fromServer = author == 255;
                             bool isEcho = text.StartsWith("فهمت") || text.StartsWith("مشغول")
-                                       || text.StartsWith("أهلاً، أنا RusteyBot") || text.StartsWith("ماشي يمين")
+                                       || text.StartsWith("أهلاً! أنا Kareem") || text.StartsWith("ماشي يمين")
                                        || text.StartsWith("بحفر") || text.StartsWith("واقف");
                             string sender = _names.TryGetValue(author, out var nm) ? nm : $"?{author}";
                             bool isOwner = _owners.Count > 0 &&
@@ -649,7 +578,7 @@ internal sealed class Bot
 
     private int TileAt(int x, int y) => _tiles.TryGetValue(Key(x, y), out var b) ? b : -2;
 
-    private bool IsSolid(int x, int y) { int t = TileAt(x, y); return t > 0 && t != 5 && t != Air; }
+    private bool IsSolid(int x, int y) { int t = TileAt(x, y); return t >= 0 && t != 5 && t != Air; }
 
     private (int x, int y)? FindTree(int px, int py, int radius)
     {
@@ -659,18 +588,275 @@ internal sealed class Bot
             {
                 int sgn = (_preferRight ? s2 : 1 - s2);
                 int tx = px + (sgn == 0 ? d : -d);
-                for (int ty = py + 1; ty >= py - 25; ty--)
+                for (int ty = py + 2; ty >= py - 3; ty--)
                 {
-                    if (TileAt(tx, ty) == 5 && !_skip.Contains(Key(tx, ty)))
+                    if (TileAt(tx, ty) == 5)
                     {
                         int lowest = ty;
                         while (TileAt(tx, lowest + 1) == 5) lowest++;
-                        return (tx, lowest);
+                        if (!_skip.Contains(Key(tx, lowest))) return (tx, lowest);
                     }
                 }
             }
         }
         return null;
+    }
+
+
+    private int TileX() => (int)Math.Floor(_px / 16f);
+    private int TileY() => (int)Math.Floor(_py / 16f);
+
+    private static bool IsOre(int t) => t == 6 || t == 7 || t == 8 || t == 9 || t == 166 || t == 167 || t == 168 || t == 169;
+
+    private (int x, int y)? FindOre(int px, int py, int radius)
+    {
+        for (int d = 1; d <= radius; d++)
+            for (int s2 = 0; s2 < 2; s2++)
+            {
+                int sgn = _preferRight ? s2 : 1 - s2;
+                int tx = px + (sgn == 0 ? d : -d);
+                for (int ty = py - 6; ty <= py + 8; ty++)
+                    if (IsOre(TileAt(tx, ty)) && !_skip.Contains(Key(tx, ty))) return (tx, ty);
+            }
+        return null;
+    }
+
+    private void MoveStep(int dir, float speed, bool jump = false)
+    {
+        _px += (speed / 60f) * dir;
+        var flags = dir > 0 ? UpdatePlayerControlFlags.ControlRight : UpdatePlayerControlFlags.ControlLeft;
+        if (jump) flags |= UpdatePlayerControlFlags.ControlJump;
+        SendUpdate(speed * dir, flags);
+    }
+
+    private async Task KillTileAt(int x, int y, CancellationToken ct)
+    {
+        int t = TileAt(x, y);
+        if (!(IsSolid(x, y) || t == 5)) return;
+        Send(new Tile { Action = TileAction.KillTile, TileX = (short)x, TileY = (short)y, Value = 0, Style = 0 });
+        _tiles[Key(x, y)] = Air;
+        await Task.Delay(90, ct);
+    }
+
+    private async Task ClearBody(int x, int y, CancellationToken ct)
+    {
+        for (int dy = 0; dy < 2; dy++) await KillTileAt(x, y - dy, ct);
+    }
+
+    // One walking step with obstacle mining, small drops and narrow-gap hops.
+    // Returns false when the way ahead is a wide gap or a cliff.
+    private async Task<bool> StepForward(int dir, CancellationToken ct)
+    {
+        SettleOnGround();
+        int px = TileX(), py = TileY();
+        int ahead = px + dir;
+        await ClearBody(ahead, py, ct);
+        if (IsSolid(ahead, py + 1))
+        {
+            MoveStep(dir, 48f);
+            await Task.Delay(16, ct);
+            return true;
+        }
+        for (int d = 1; d <= 8; d++)
+        {
+            if (IsSolid(ahead, py + 1 + d))
+            {
+                MoveStep(dir, 48f);
+                _py += 16f * d;
+                SendUpdate(0f, UpdatePlayerControlFlags.None);
+                await Task.Delay(80, ct);
+                return true;
+            }
+        }
+        if (IsSolid(ahead + dir, py + 1))
+        {
+            Log($"jumping gap at ({ahead},{py})");
+            float startY = _py;
+            for (int i = 1; i <= 26 && !ct.IsCancellationRequested; i++)
+            {
+                _py = startY - (float)(Math.Sin(Math.PI * i / 26.0) * 44.0);
+                MoveStep(dir, 48f);
+                await Task.Delay(16, ct);
+            }
+            _py = startY;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            return true;
+        }
+        Log($"step blocked at ({px},{py}) dir {dir}: ahead {TileAt(ahead, py)}/{TileAt(ahead, py - 1)} below {TileAt(ahead, py + 1)} next {TileAt(ahead + dir, py + 1)} under {TileAt(px, py + 1)}");
+        return false;
+    }
+
+    private async Task ChopTree(int tx, int ty, CancellationToken ct)
+    {
+        int guard = 0;
+        while (guard++ < 600 && !ct.IsCancellationRequested)
+        {
+            int cur = TileX();
+            if (Math.Abs(cur - tx) <= 1) break;
+            int dir = tx > cur ? +1 : -1;
+            if (!await StepForward(dir, ct))
+            {
+                Log($"unreachable tree ({tx},{ty}), switching direction");
+                _skip.Add(Key(tx, ty));
+                _preferRight = !_preferRight;
+                _unreachable++;
+                return;
+            }
+        }
+        SendUpdate(0f, UpdatePlayerControlFlags.None);
+        if (Math.Abs(TileX() - tx) > 2)
+        {
+            Log($"unreachable tree ({tx},{ty}), switching direction");
+            _skip.Add(Key(tx, ty));
+            _preferRight = !_preferRight;
+            return;
+        }
+        for (int pass = 0; pass < 6 && !ct.IsCancellationRequested; pass++)
+        {
+            bool any = false;
+            for (int k = 0; k < 40; k++)
+            {
+                int tyy = ty - k;
+                if (TileAt(tx, tyy) != 5) break;
+                any = true;
+                Send(new Tile { Action = TileAction.KillTile, TileX = (short)tx, TileY = (short)tyy, Value = 0, Style = 0 });
+                _tiles[Key(tx, tyy)] = Air;
+                await Task.Delay(120, ct);
+            }
+            if (!any) break;
+            await Task.Delay(200, ct);
+        }
+        _woodChopped++;
+        _digBudget = 3;
+        _dryExplore = 0;
+        Log($"chopped tree at ({tx},{ty}) - trees so far {_woodChopped}");
+    }
+
+    private async Task<bool> ExploreSurface(int dir, int maxTiles, CancellationToken ct)
+    {
+        int startX = TileX();
+        for (int i = 0; i < maxTiles && !ct.IsCancellationRequested; i++)
+        {
+            int px = TileX(), py = TileY();
+            if (FindTree(px, py, 70) != null) { Log($"explore: tree in sight at ({px},{py})"); return true; }
+            if (!await StepForward(dir, ct))
+            {
+                SendUpdate(0f, UpdatePlayerControlFlags.None);
+                Log($"explore: blocked at ({TileX()},{TileY()}), turning round");
+                return false;
+            }
+            if (FindOre(px, py, 6) != null) { Log($"explore: ore close at ({px},{py})"); return true; }
+            if (Math.Abs(TileX() - startX) > maxTiles) break;
+        }
+        SendUpdate(0f, UpdatePlayerControlFlags.None);
+        Log($"explore: walked to ({TileX()},{TileY()}), no tree yet");
+        return true;
+    }
+
+    // The bot does not simulate gravity, so snap it down onto the first floor below it.
+    private void SettleOnGround()
+    {
+        int px = TileX(), py = TileY();
+        if (IsSolid(px, py + 1)) return;
+        for (int d = 1; d <= 3; d++)
+        {
+            if (!IsSolid(px, py + 1 + d)) continue;
+            _py += 16f * d;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            Log($"settled on ground at ({px},{TileY()})");
+            return;
+        }
+    }
+
+    private async Task ClimbToSurface(CancellationToken ct)
+    {
+        for (int step = 0; step < 80 && !ct.IsCancellationRequested; step++)
+        {
+            int px = TileX(), py = TileY();
+            if (py - _spawnY <= 2) { Log($"climbed out at ({px},{py})"); break; }
+            for (int dy = 1; dy <= 3; dy++) await KillTileAt(px, py - dy, ct);
+            _py -= 16f;
+            SendUpdate(0f, UpdatePlayerControlFlags.ControlJump);
+            await Task.Delay(110, ct);
+        }
+        SendUpdate(0f, UpdatePlayerControlFlags.None);
+        SettleOnGround();
+        _digBudget = 2;
+        Log($"after climbing at ({TileX()},{TileY()}), depth {TileY() - _spawnY}");
+    }
+
+    private async Task MineTo(int tx, int ty, CancellationToken ct)
+    {
+        int guard = 0;
+        while (guard++ < 400 && !ct.IsCancellationRequested && Math.Abs(TileX() - tx) > 1)
+        {
+            int dir = tx > TileX() ? +1 : -1;
+            if (!await StepForward(dir, ct)) break;
+        }
+        SendUpdate(0f, UpdatePlayerControlFlags.None);
+        int cx = TileX();
+        if (Math.Abs(cx - tx) > 3)
+        {
+            Log($"could not reach ore at ({tx},{ty}), skipping it");
+            _skip.Add(Key(tx, ty));
+            return;
+        }
+        for (int g2 = 0; g2 < 40 && !ct.IsCancellationRequested; g2++)
+        {
+            int cy = TileY();
+            if (Math.Abs(cy - ty) <= 3) break;
+            if (ty > cy)
+            {
+                await KillTileAt(cx, cy + 2, ct);
+                await KillTileAt(cx, cy + 3, ct);
+                _py += 16f;
+            }
+            else
+            {
+                for (int dy = 1; dy <= 3; dy++) await KillTileAt(cx, cy - dy, ct);
+                _py -= 16f;
+            }
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            await Task.Delay(120, ct);
+        }
+        int cy2 = TileY();
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dy = 0; dy <= 3; dy++)
+            {
+                int yy = cy2 + dy;
+                if (!IsOre(TileAt(cx + dx, yy))) continue;
+                Send(new Tile { Action = TileAction.KillTile, TileX = (short)(cx + dx), TileY = (short)yy, Value = 0, Style = 0 });
+                _tiles[Key(cx + dx, yy)] = Air;
+                _oreMined++;
+                await Task.Delay(130, ct);
+            }
+        SendUpdate(0f, UpdatePlayerControlFlags.None);
+        Log($"ore run done at ({TileX()},{TileY()}), ore mined {_oreMined}");
+    }
+
+    private async Task DigShaft(CancellationToken ct)
+    {
+        int cx = TileX();
+        for (int row = 0; row < 8 && !ct.IsCancellationRequested; row++)
+        {
+            int cy = TileY();
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                await KillTileAt(cx + dx, cy + 2, ct);
+                await KillTileAt(cx + dx, cy + 3, ct);
+            }
+            _py += 32f;
+            SendUpdate(0f, UpdatePlayerControlFlags.None);
+            await Task.Delay(200, ct);
+            if (FindOre(cx, TileY(), 8) != null) { Log($"shaft: ore spotted at depth {TileY() - _spawnY}"); return; }
+        }
+        int dir = _preferRight ? +1 : -1;
+        for (int i = 0; i < 40 && !ct.IsCancellationRequested; i++)
+        {
+            if (!await StepForward(dir, ct)) break;
+            if (FindOre(TileX(), TileY(), 6) != null) { Log("tunnel: ore spotted"); return; }
+        }
+        Log($"shaft done at ({TileX()},{TileY()}), depth {TileY() - _spawnY}");
     }
 
     private void SendPlayerInfo()
