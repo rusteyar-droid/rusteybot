@@ -643,9 +643,23 @@ internal sealed class Bot
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
-            case 13: // player update broadcast (other players' positions)
+            case 13: // player update broadcast: positions of every other player (1.4.6.2 layout)
             {
                 if (_debugP13) Log($"p13 slot={(frame.Length > 2 ? frame[1] : -1)} hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 40))}");
+                try
+                {
+                    if (frame.Length >= 1 + 14)
+                    {
+                        byte pid13 = frame[1];
+                        float ox13 = BitConverter.ToSingle(frame, 1 + 6);
+                        float oy13 = BitConverter.ToSingle(frame, 1 + 10);
+                        bool sane = !float.IsNaN(ox13) && !float.IsNaN(oy13)
+                                    && ox13 >= 0 && ox13 <= _maxTilesX * 16f
+                                    && oy13 >= 0 && oy13 <= _maxTilesY * 16f;
+                        if (sane && pid13 != _slot) _otherPos[pid13] = (ox13, oy13);
+                    }
+                }
+                catch (Exception ex) { Log($"p13 error: {ex.Message}"); }
                 break;
             }
             case 12:
@@ -788,6 +802,7 @@ internal sealed class Bot
     {
         int t = TileAt(x, y);
         if (!(IsSolid(x, y) || t == 5)) return;
+        if (PlayerNear(x, y, 3)) { Log($"skip tile ({x},{y}): a player is right there"); return; }
         Send(new Tile { Action = TileAction.KillTile, TileX = (short)x, TileY = (short)y, Value = 0, Style = 0 });
         _tiles[Key(x, y)] = Air;
         await Task.Delay(90, ct);
