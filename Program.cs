@@ -211,6 +211,44 @@ internal sealed class Bot
         Say(_autonomy ? "hey! I am Kareem. gonna chop some wood, tell me if you need me."
                       : "hey! I am Kareem. standing here waiting for orders.");
 
+        if (Environment.GetEnvironmentVariable("BOT_STAND_PICK") == "1")
+        {
+            _autonomy = true;
+            _ = Task.Run(async () =>
+            {
+            await Task.Delay(12000, ct);
+            for (int i = 0; i < 60; i++)
+            {
+                if (_ground.Count > 0)
+                {
+                    var tgt = _ground.OrderBy(g => Math.Abs(g.Value.x - _px) + Math.Abs(g.Value.y - _py)).First();
+                    float dx = tgt.Value.x - _px;
+                    Log($"standpick #{tgt.Key} id{tgt.Value.type} dx={dx:F0} dy={tgt.Value.y - _py:F0} inv={_inv.Count}");
+                    if (Math.Abs(dx) > 6f)
+                    {
+                        var st = new byte[1];
+                        await StepForward(dx > 0 ? +1 : -1, ct);
+                    }
+                }
+                else Log("standpick: no items known");
+                await Task.Delay(400, ct);
+            }
+            Log("standpick done, inventory slots: " + _inv.Count);
+            }, ct);
+        }
+
+        if (Environment.GetEnvironmentVariable("BOT_TEST_DROP") == "1")
+        {
+            await Task.Delay(2500, ct);
+            SendSlot(1, 71, 5);
+            await Task.Delay(1200, ct);
+            Log("test: dropping a coin stack to check the ItemDrop packet");
+            DropItem(71, 5, 0);
+            await Task.Delay(3000, ct);
+            Log("test: drop check finished");
+            return;
+        }
+
         // Planner: pick its own goal from the decoded map instead of following orders.
         // Goals: chop wood, explore the surface for more trees, mine ore it can see,
         // dig a shaft when it has wood, and climb back out when it has gone too deep.
@@ -281,6 +319,7 @@ internal sealed class Bot
                                 continue;
                             }
                             _busy = "standing near abaaty";
+                            TryPickup();
                             SendUpdate(0f, UpdatePlayerControlFlags.None);
                             try { await Task.Delay(600, ct); } catch { return; }
                             continue;
@@ -306,6 +345,7 @@ internal sealed class Bot
                     }
                     var tree = FindTree(px, py, 70);
                     var ore = tree == null ? FindOre(px, py, 30) : null;
+                    TryPickup();
                     if (tree != null)
                     {
                         _busy = "chopping wood right now";
@@ -329,7 +369,7 @@ internal sealed class Bot
                         _busy = "going for some ore I spotted";
                         int ox = ore.Value.x, oy = ore.Value.y;
                         Log($"goal: ore tile {TileAt(ox, oy)} at ({ox},{oy})");
-                        if (oy > py + 4 && Math.Abs(ox - px) <= 2)
+                        if (depth > 4 && oy > py + 4 && Math.Abs(ox - px) <= 2)
                         {
                             _busy = "digging a narrow shaft down to ore";
                             Log($"goal: narrow shaft straight down to ore at ({ox},{oy}) from ({px},{py})");
@@ -373,6 +413,11 @@ internal sealed class Bot
     {
         var t = text.Trim();
         Log($"command: {t}");
+        if (t.Contains("hp") || t.Contains("health") || t.Contains("mana") || t.Contains("صحت") || t.Contains("حيات") || t.Contains("مانا") || t.Contains("دمي"))
+        {
+            Say($"hp {_hp}/{_maxHp} mana {_mp}/{_maxMp}");
+            return;
+        }
         if (t.Contains("اقتل") || t.Contains("هاجم") || t.Contains("kill") || t.Contains("attack") || t.Contains("fight"))
         {
             Say("ok, hunting nearby monsters.");
@@ -394,6 +439,11 @@ internal sealed class Bot
                 }
                 Log($"hunt done, kills {_kills}");
             });
+            return;
+        }
+        if (t.Contains("هات") || t.Contains("سلم") || t.Contains("give") || t.Contains("hand it") || t.Contains("hand over"))
+        {
+            await GiveToOwner(ct);
             return;
         }
         if (t.Contains("العب لوحدك") || t.Contains("العب") || t.Contains("play") || t.Contains("autonomy"))
@@ -457,6 +507,12 @@ internal sealed class Bot
         if (!await _actionLock.WaitAsync(0)) { Say("busy right now, one sec."); return; }
         try
         {
+            if (TileY() - _spawnY < 3)
+            {
+                Say("not digging a hole on the surface - ask me again once we are underground.");
+                Log("refused to dig: still on the surface");
+                return;
+            }
             int tx = (int)Math.Floor(_px / 16f);
             int ty = (int)Math.Floor(_py / 16f) + 3;
             Say("digging down.");
@@ -557,6 +613,12 @@ internal sealed class Bot
     }
 
     private static readonly string _password = Environment.GetEnvironmentVariable("BOT_PASSWORD") ?? "";
+    private int _hp = 100, _maxHp = 100, _mp = 20, _maxMp = 20;
+    private readonly Dictionary<int, (short item, short stack, byte prefix)> _inv = new();
+    private static int _netItemId = 400;
+    private readonly Dictionary<int, (float x, float y, int type, int stack)> _ground = new();
+    private DateTime _lastPickupTry = DateTime.MinValue;
+    private readonly HashSet<int> _claimed = new();
 
     private void HandlePacket(byte id, byte[] frame)
     {
@@ -681,6 +743,7 @@ internal sealed class Bot
                                 if (!isOwner)
                                 {
                                     Log($"CHAT from '{sender}': {text}");
+                                    if (LooksLikeCommand(text)) Log($"REJECTED command from '{sender}' (not owner): {text}");
                                     if ((DateTime.UtcNow - _lastChatReply).TotalSeconds > 20)
                                     {
                                         _lastChatReply = DateTime.UtcNow;
@@ -763,9 +826,27 @@ internal sealed class Bot
                 catch (Exception ex) { Log($"section parse error: {ex.Message}"); }
                 if (!_spawned) SendSpawn();
                 break;
-            case 5: // PlayerSlot (server -> client): learn the exact layout for our own inventory sync
+            case 5: // PlayerInventorySlot: player byte, slot int16, item int16, prefix byte, stack int16
             {
                 if (_debugP13) Log($"p5 hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 12))}");
+                try
+                {
+                    if (payloadLen >= 8)
+                    {
+                        byte pl5 = frame[1];
+                        short slot5 = BitConverter.ToInt16(frame, 2);
+                        short item5 = BitConverter.ToInt16(frame, 4);
+                        byte pre5 = frame[6];
+                        short st5 = BitConverter.ToInt16(frame, 7);
+                        if (pl5 == _slot)
+                        {
+                            if (item5 == 0 || st5 <= 0) _inv.Remove(slot5);
+                            else _inv[slot5] = (item5, st5, pre5);
+                            Log($"inv slot {slot5} = item {item5} x{st5}");
+                        }
+                    }
+                }
+                catch (Exception ex) { Log($"inv parse error: {ex.Message}"); }
                 break;
             }
             case 13: // player update broadcast: positions of every other player (1.4.6.2 layout)
@@ -785,6 +866,45 @@ internal sealed class Bot
                     }
                 }
                 catch (Exception ex) { Log($"p13 error: {ex.Message}"); }
+                break;
+            }
+            case 21: // ItemDrop: itemIndex int16, x float, y float, vx float, vy float, stack int16, prefix byte, flags byte, netId int16
+            {
+                try
+                {
+                    if (payloadLen >= 21)
+                    {
+                        short idx = BitConverter.ToInt16(frame, 1);
+                        float gx = BitConverter.ToSingle(frame, 3);
+                        float gy = BitConverter.ToSingle(frame, 7);
+                        short stack = BitConverter.ToInt16(frame, 19);
+                        short netId = payloadLen >= 24 ? BitConverter.ToInt16(frame, 23) : (short)0;
+                        if (stack > 0 && idx >= 0) _ground[idx] = (gx, gy, netId, stack);
+                        Log($"item on the ground #{idx} id{netId} x{stack} at ({gx / 16f:F0},{gy / 16f:F0})");
+                    }
+                    else Log($"item packet short ({payloadLen}b) hex={BitConverter.ToString(frame, 1, Math.Min(payloadLen, 20))}");
+                }
+                catch (Exception ex) { Log($"item parse error: {ex.Message}"); }
+                break;
+            }
+            case 16: // PlayerHp: playerId byte, hp int16, maxHp int16
+            {
+                try
+                {
+                    var php = new PlayerHp(Body(frame, payloadLen));
+                    if (php.PlayerId == _slot) { _hp = php.Hp; _maxHp = php.MaxHp; }
+                }
+                catch (Exception ex) { Log($"hp parse error: {ex.Message}"); }
+                break;
+            }
+            case 42: // PlayerMana: playerId byte, mana int16, maxMana int16
+            {
+                try
+                {
+                    var pmp = new PlayerMana(Body(frame, payloadLen));
+                    if (pmp.PlayerId == _slot) { _mp = pmp.Mana; _maxMp = pmp.MaxMana; }
+                }
+                catch (Exception ex) { Log($"mana parse error: {ex.Message}"); }
                 break;
             }
             case 12:
@@ -844,6 +964,82 @@ internal sealed class Bot
             n += run + 1;
         }
         Log($"section {sx},{sy}: {n} tiles, map={_tiles.Count}");
+    }
+
+    private void DropItem(short itemType, short stack, byte prefix)
+    {
+        float dir = (TileX() % 2 == 0) ? 1f : -1f;
+        Send(new ItemDrop
+        {
+            ItemIndex = itemType,
+            PositionX = _px,
+            PositionY = _py,
+            VelocityX = dir * 2f,
+            VelocityY = -1f,
+            Stack = stack,
+            Prefix = prefix,
+            Flags = (WorldItemSyncFlags)0,
+            ItemNetId = (short)(_netItemId++),
+        });
+        Log($"dropped item {itemType} x{stack}");
+    }
+
+    private async Task GiveToOwner(CancellationToken ct)
+    {
+        byte oslot = OwnerSlot();
+        if (oslot == 255 || !_otherPos.TryGetValue(oslot, out var op))
+        {
+            Say("I can't see you, come closer and ask again.");
+            return;
+        }
+        int otx = (int)Math.Floor(op.x / 16f);
+        for (int st = 0; st < 8 && Math.Abs(otx - TileX()) > 3 && !ct.IsCancellationRequested; st++)
+        {
+            if (!await StepForward(otx > TileX() ? +1 : -1, ct)) break;
+        }
+        int given = 0;
+        foreach (var kv in _inv.Where(k => k.Key != 0 && k.Value.item != 0 && k.Value.stack > 0).ToList())
+        {
+            DropItem(kv.Value.item, kv.Value.stack, kv.Value.prefix);
+            _inv.Remove(kv.Key);
+            given++;
+        }
+        Say(given > 0 ? $"here you go, {given} stack(s) on the ground." : "my bag is empty right now.");
+        Log($"give: dropped {given} stack(s) next to owner");
+    }
+
+    private void TryPickup()
+    {
+        if (_ground.Count == 0) return;
+        if ((DateTime.UtcNow - _lastPickupTry).TotalMilliseconds < 300) return;
+        _lastPickupTry = DateTime.UtcNow;
+        foreach (var kv in _ground.ToList())
+        {
+            if (_claimed.Contains(kv.Key)) continue;
+            float dx = kv.Value.x - _px, dy = kv.Value.y - _py;
+            if (Math.Abs(dx) > 56f || Math.Abs(dy) > 56f) continue;
+            _claimed.Add(kv.Key);
+            var claim = new byte[3];
+            claim[0] = 151;                                  // SyncItemDespawn: the reserved client reports the pickup
+            BitConverter.GetBytes((short)kv.Key).CopyTo(claim, 1);
+            SendRaw(claim);
+            // Terraria's inventory is client-authoritative: after reporting the pickup we put the
+            // item in our own bag and sync the slot to the server.
+            int free = 1;
+            while (_inv.ContainsKey(free) && free < 58) free++;
+            _inv[free] = ((short)kv.Value.type, (short)kv.Value.stack, (byte)0);
+            SendSlot((byte)free, (short)kv.Value.type, (short)kv.Value.stack);
+            _ground.Remove(kv.Key);
+            Log($"picked up #{kv.Key} id{kv.Value.type} x{kv.Value.stack} into slot {free}");
+        }
+    }
+
+    private static readonly string[] _cmdWords = { "kill", "attack", "fight", "stop", "wait", "stay", "play", "mine", "dig", "walk", "hp", "follow", "come",
+        "اقتل", "هاجم", "اقف", "استنى", "العب", "احفر", "امشي", "تعالى", "اتبع", "صحت" };
+    private static bool LooksLikeCommand(string text)
+    {
+        var low = text.ToLowerInvariant();
+        return _cmdWords.Any(w => low.Contains(w));
     }
 
     private int TileAt(int x, int y) => _tiles.TryGetValue(Key(x, y), out var b) ? b : -2;
