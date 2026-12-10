@@ -89,6 +89,8 @@ internal sealed class Bot
     private int _digBudget = 3;
     private int _dryExplore;
     private int _unreachable;
+    private DateTime _lastChatReply = DateTime.MinValue;
+    private string _busy = "بلف أشوف الدنيا.";
     private static long Key(int x, int y) => ((long)x << 32) ^ (uint)y;
     private static bool FrameImp(int t) => t < 754 && (FrameImportant[t / 64] & (1UL << (t % 64))) != 0;
     private readonly Dictionary<byte, string> _names = new();
@@ -201,6 +203,7 @@ internal sealed class Bot
                     var ore = tree == null ? FindOre(px, py, 30) : null;
                     if (tree != null)
                     {
+                        _busy = "باجمع خشب دلوقتي.";
                         Log($"goal: wood - tree at ({tree.Value.x},{tree.Value.y}) from ({px},{py})");
                         await ChopTree(tree.Value.x, tree.Value.y, ct);
                     }
@@ -212,11 +215,13 @@ internal sealed class Bot
                     }
                     else if (depth > 12)
                     {
+                        _busy = "راجع أطلع للسطح، كنت بحفر تحت.";
                         Log($"goal: back to the surface, depth {depth} at ({px},{py})");
                         await ClimbToSurface(ct);
                     }
                     else if (ore != null)
                     {
+                        _busy = "رايح على خام شفته في الخريطة.";
                         Log($"goal: ore tile {TileAt(ore.Value.x, ore.Value.y)} at ({ore.Value.x},{ore.Value.y})");
                         await MineTo(ore.Value.x, ore.Value.y, ct);
                     }
@@ -224,11 +229,13 @@ internal sealed class Bot
                     {
                         _digBudget--;
                         _dryExplore = 0;
+                        _busy = "بحفر بئر تحت، بفتش على خام.";
                         Log($"goal: dig a shaft for ore, depth {depth} at ({px},{py})");
                         await DigShaft(ct);
                     }
                     else
                     {
+                        _busy = "بلف على السطح أدور على شجر.";
                         Log($"goal: explore the surface, dir {exploreDir} from ({px},{py})");
                         if (!await ExploreSurface(exploreDir, 80, ct)) exploreDir = -exploreDir;
                         _dryExplore++;
@@ -479,7 +486,12 @@ internal sealed class Bot
                             {
                                 if (!isOwner)
                                 {
-                                    Log($"IGNORED chat from '{sender}': {text}");
+                                    Log($"CHAT from '{sender}': {text}");
+                                    if ((DateTime.UtcNow - _lastChatReply).TotalSeconds > 20)
+                                    {
+                                        _lastChatReply = DateTime.UtcNow;
+                                        Say(ReplyFor(text));
+                                    }
                                 }
                                 else
                                 {
@@ -857,6 +869,20 @@ internal sealed class Bot
             if (FindOre(TileX(), TileY(), 6) != null) { Log("tunnel: ore spotted"); return; }
         }
         Log($"shaft done at ({TileX()},{TileY()}), depth {TileY() - _spawnY}");
+    }
+
+    private string ReplyFor(string text)
+    {
+        string t = text.ToLowerInvariant();
+        if (t.Contains("ازيك") || t.Contains("إزيك") || t.Contains("عامل ايه") || t.Contains("هاي") || t.Contains("hi") || t.Contains("hello"))
+            return "أهلاً! أنا Kareem. " + _busy;
+        if (t.Contains("بتعمل") || t.Contains("what"))
+            return _busy;
+        if (t.Contains("تعالى") || t.Contains("يلا") || t.Contains("come"))
+            return "ماشي، جاي عليك. " + _busy;
+        if (t.Contains("ساعد") || t.Contains("مساعدة") || t.Contains("help"))
+            return "أيوه، قوللي عايز إيه وأنا أعمله.";
+        return "تمام. " + _busy;
     }
 
     private void SendPlayerInfo()
