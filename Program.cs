@@ -78,6 +78,7 @@ internal static class Program
             if (cts.IsCancellationRequested) break;
             if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
             int wait = (DateTime.UtcNow - sessionStart).TotalSeconds < 5 ? 90 : 45;
+            if (Bot.LastDisconnect.Contains("already on this server")) wait = 240;
             Console.WriteLine($"[reconnect] reconnecting in {wait}s...");
             for (int i = 0; i < wait; i++)
             {
@@ -97,6 +98,7 @@ internal sealed class Bot
     private readonly int _port;
     private readonly string _name;
 
+    public static string LastDisconnect = "";
     private TcpClient? _tcp;
     private NetworkStream? _stream;
     private byte _slot;
@@ -333,6 +335,7 @@ internal sealed class Bot
                             continue;
                         }
                         _busy = "standing still, waiting for orders";
+                        TryPickup();
                         SendUpdate(0f, UpdatePlayerControlFlags.None);
                         try { await Task.Delay(800, ct); } catch { return; }
                         continue;
@@ -692,6 +695,7 @@ internal sealed class Bot
                         }
                     }
                     Log($"DISCONNECTED by server: mode={mode} msg='{s}'{extra}");
+                    LastDisconnect = s ?? "";
                 }
                 catch (Exception ex)
                 {
