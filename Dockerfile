@@ -10,4 +10,6 @@ WORKDIR /app
 COPY --from=build /app .
 ENV PORT=7860
 ENV BOT_OWNER=
-CMD ["dotnet", "TerrariaBot.dll", "168.119.78.155", "20225", "Kareem"]
+ENV BOT_HOST=127.0.0.1
+ENV BOT_PORT=7777
+CMD ["sh", "-c", "exec dotnet TerrariaBot.dll \"${BOT_HOST}\" \"${BOT_PORT}\" Kareem"]
