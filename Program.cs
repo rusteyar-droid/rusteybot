@@ -8,6 +8,45 @@ namespace TerrariaBot;
 
 internal static class Program
 {
+
+    private static int _lastApiPort = -1;
+    private static DateTime _lastApiCheck = DateTime.MinValue;
+
+    private static async Task<int> ResolvePortAsync(int currentPort)
+    {
+        string? key = Environment.GetEnvironmentVariable("FALIX_API_KEY");
+        if (string.IsNullOrWhiteSpace(key)) return currentPort;
+        if ((DateTime.UtcNow - _lastApiCheck).TotalSeconds < 20 && _lastApiPort > 0) return _lastApiPort;
+        string sid = Environment.GetEnvironmentVariable("FALIX_SERVER_ID") ?? "3606201";
+        _lastApiCheck = DateTime.UtcNow;
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + key);
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
+            var resp = await http.GetAsync("https://client.falixnodes.net/api/v2/servers/" + sid);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Console.WriteLine($"[api] port lookup HTTP {(int)resp.StatusCode}");
+                return currentPort;
+            }
+            using var doc = System.Text.Json.JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            var root = doc.RootElement;
+            var data = (root.ValueKind == System.Text.Json.JsonValueKind.Object && root.TryGetProperty("data", out var dd)) ? dd : root;
+            if (data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("allocation", out var alloc)
+                && alloc.ValueKind == System.Text.Json.JsonValueKind.Object && alloc.TryGetProperty("port", out var p)
+                && p.TryGetInt32(out int np) && np > 0)
+            {
+                _lastApiPort = np;
+                if (np != currentPort) Console.WriteLine($"[api] port {np} (was {currentPort})");
+                return np;
+            }
+            Console.WriteLine("[api] no allocation in response");
+        }
+        catch (Exception ex) { Console.WriteLine("[api] port lookup failed: " + ex.Message); }
+        return currentPort;
+    }
+
     internal static volatile bool JoinNow;
 
     private static async Task<int> Main(string[] args)
@@ -130,6 +169,7 @@ internal static class Program
                 sessionStart = DateTime.UtcNow;
                 try
                 {
+                    port = await ResolvePortAsync(port);
                     bot = new Bot(host, port, name);
                     await bot.RunAsync(sessionCts.Token);
                 }
