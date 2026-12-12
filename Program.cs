@@ -12,6 +12,48 @@ internal static class Program
     private static int _lastApiPort = -1;
     private static DateTime _lastApiCheck = DateTime.MinValue;
 
+
+    private static DateTime _lastPowerAttempt = DateTime.MinValue;
+
+    private static bool InsideWarmWindow()
+    {
+        var cairo = DateTime.UtcNow.AddHours(2);
+        return cairo.Hour >= 18 || cairo.Hour < 8;
+    }
+
+    private static async Task TryPowerStartAsync()
+    {
+        string? key = Environment.GetEnvironmentVariable("FALIX_POWER_KEY");
+        if (string.IsNullOrWhiteSpace(key)) return;
+        if (!InsideWarmWindow()) return;
+        if ((DateTime.UtcNow - _lastPowerAttempt).TotalMinutes < 5) return;
+        _lastPowerAttempt = DateTime.UtcNow;
+        string sid = Environment.GetEnvironmentVariable("FALIX_SERVER_ID") ?? "3606201";
+        string baseUrl = "https://client.falixnodes.net/api/v2/servers/" + sid;
+        try
+        {
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Authorization", "Bearer " + key);
+            http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
+            var st = await http.GetStringAsync(baseUrl + "/status");
+            using var doc = System.Text.Json.JsonDocument.Parse(st);
+            var root = doc.RootElement;
+            var data = (root.ValueKind == System.Text.Json.JsonValueKind.Object && root.TryGetProperty("data", out var dd)) ? dd : root;
+            string state = data.TryGetProperty("state", out var se) ? (se.GetString() ?? "") : "";
+            if (state != "offline")
+            {
+                Console.WriteLine($"[power] server state is '{state}', not starting it");
+                return;
+            }
+            using var content = new StringContent("{\"signal\":\"start\"}", System.Text.Encoding.UTF8, "application/json");
+            var resp = await http.PostAsync(baseUrl + "/power", content);
+            string body = await resp.Content.ReadAsStringAsync();
+            if (body.Length > 200) body = body.Substring(0, 200);
+            Console.WriteLine($"[power] start request -> HTTP {(int)resp.StatusCode} {body}");
+        }
+        catch (Exception ex) { Console.WriteLine("[power] start failed: " + ex.Message); }
+    }
+
     private static async Task<int> ResolvePortAsync(int currentPort)
     {
         string? key = Environment.GetEnvironmentVariable("FALIX_API_KEY");
@@ -161,6 +203,7 @@ internal static class Program
         });
 
         DateTime sessionStart = DateTime.UtcNow;
+        int consecutiveFailures = 0;
         while (!cts.IsCancellationRequested)
         {
             using (var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
@@ -170,6 +213,7 @@ internal static class Program
                 try
                 {
                     port = await ResolvePortAsync(port);
+                    if (consecutiveFailures >= 2) await TryPowerStartAsync();
                     bot = new Bot(host, port, name);
                     await bot.RunAsync(sessionCts.Token);
                 }
@@ -181,6 +225,7 @@ internal static class Program
                     bot?.Close();
                 }
             }
+            if ((DateTime.UtcNow - sessionStart).TotalSeconds < 20) consecutiveFailures++; else consecutiveFailures = 0;
             if (cts.IsCancellationRequested) break;
             if (JoinNow) { JoinNow = false; Console.WriteLine("[join] reconnecting immediately"); continue; }
             int wait = (DateTime.UtcNow - sessionStart).TotalSeconds < 5 ? 30 : 15;
